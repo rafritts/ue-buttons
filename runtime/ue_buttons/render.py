@@ -66,7 +66,28 @@ def _link_in_range(c, actor):
     return True, None
 
 
-def _link_materialised(c):
+def _check_mat_compile(base, cache=None):
+    """Return compile-error summary if a Material fails to compile, else None."""
+    if base is None or not hasattr(unreal, "MaterialEditingLibrary"):
+        return None
+    if hasattr(unreal, "Material") and not isinstance(base, unreal.Material):
+        return None
+    key = base.get_path_name()
+    if cache is not None and key in cache:
+        return cache[key]
+    err = None
+    try:
+        unreal.MaterialEditingLibrary.get_statistics(base)
+    except Exception as e:
+        msg = str(e).strip().splitlines()
+        detail = next((ln.strip() for ln in msg[1:] if ln.strip()), msg[0] if msg else "compile failed")
+        err = detail[:140]
+    if cache is not None:
+        cache[key] = err
+    return err
+
+
+def _link_materialised(c, mat_cache=None):
     if not hasattr(c, "get_num_materials"):
         return True, None
     try:
@@ -83,10 +104,13 @@ def _link_materialised(c):
             base = m.get_base_material()
             dom = base.get_editor_property("material_domain") if base else None
         except Exception:
-            dom = None
+            base, dom = None, None
         if dom is not None and dom != unreal.MaterialDomain.MD_SURFACE:
             return False, (f"slot {i} material domain is {str(dom).split('.')[-1]} — not a "
                            "surface material → assign a surface-domain material")
+        comp_err = _check_mat_compile(base, mat_cache)
+        if comp_err:
+            return False, f"slot {i} material failed to compile (renders default grid): {comp_err}"
     return True, None
 
 
@@ -105,12 +129,12 @@ def _link_render_data(c):
     return True, None
 
 
-def _walk_component(c, actor):
+def _walk_component(c, actor, mat_cache=None):
     checks = {
         "shown": _link_shown(c, actor),
         "bounded": _link_bounded(c, actor),
         "in_range": _link_in_range(c, actor),
-        "materialised": _link_materialised(c),
+        "materialised": _link_materialised(c, mat_cache),
         "render_data": _link_render_data(c),
     }
     links = {k: {"ok": ok, "detail": d} for k, (ok, d) in checks.items()}
@@ -118,7 +142,7 @@ def _walk_component(c, actor):
     return {"links": links, "draws": not breaks, "breaks": breaks}
 
 
-def walk_actor(actor):
+def walk_actor(actor, mat_cache=None):
     """Walk the gating chain for an actor. Draws iff ≥1 renderable primitive passes all hard links."""
     comps = _prim_components(actor)
     if not comps:
@@ -128,7 +152,7 @@ def walk_actor(actor):
         return {"label": actor.get_actor_label(), "draws": False, "comps": 0,
                 "first_break": ("bounded", "no primitive component to draw"),
                 "components": []}
-    walked = [(c, _walk_component(c, actor)) for c in comps]
+    walked = [(c, _walk_component(c, actor, mat_cache)) for c in comps]
     drawing = [w for _, w in walked if w["draws"]]
     best = min(walked, key=lambda cw: len(cw[1]["breaks"]))
     first_break = None if drawing else best[1]["breaks"][0]
@@ -157,9 +181,10 @@ def render_line(labels):
     actors = [a for a in actors if a is not None]
     if not actors:
         return None
+    mat_cache = {}
     findings = []
     for a in actors:
-        w = walk_actor(a)
+        w = walk_actor(a, mat_cache=mat_cache)
         if not w["draws"]:
             link, detail = w["first_break"]
             findings.append(f"{w['label']}: {link} — {detail}")
