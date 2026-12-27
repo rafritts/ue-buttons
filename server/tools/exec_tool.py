@@ -104,7 +104,7 @@ def exec_tool(
     Runs with `__name__ == "__main__"`, injects `unreal`, `math`, `random`, and `ueb`
     helpers (`actor`, `actors`, `tag`, `inspect`, `selection`, `looking_at`, `bounds`,
     `trace`, `trace_ground`, `rest_on`, `snap_flush`, `attach_socket`, `spawn_asset`,
-    `spawn_light`, `spawn_decal`, `material_instance`, `set_material`, `import_usd`, `modify`, `compile_bp`,
+    `spawn_light`, `spawn_decal`, `material_instance`, `set_material`, `set_physics`, `import_usd`, `modify`, `compile_bp`,
     `read_bp_dsl`, `write_bp_dsl`, `feel`, `validate`, `expect`, `assets`).
 
     Wrapped in ONE editor transaction with SPEC-16 whole-outliner diff, external-mutation

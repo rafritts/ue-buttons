@@ -248,6 +248,51 @@ def _face_ray_origins(b, d, grid=3, push=0.5, inset=0.85):
     return origins
 
 
+def _ensure_mesh_physics_collision(mesh_obj, collision="convex_hull", save=False):
+    """Ensure a StaticMesh has cooked simple/convex collision and does not use ComplexAsSimple.
+
+    Chaos Physics silently disables simulation (or yields 0 shapes / fallback 1 kg mass) on
+    meshes whose `CollisionTraceFlag` is `CTF_USE_COMPLEX_AS_SIMPLE` (the USD import default).
+    Uses `StaticMeshEditorSubsystem.set_collision_complexity` so C++ rebuilds Chaos physics
+    meshes and refreshes component physics states. Returns `(shape_count, modified_bool)`.
+    """
+    if mesh_obj is None:
+        return 0, False
+    smes = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+    modified = False
+    cnt = 0
+    if smes is not None:
+        cnt = int(smes.get_convex_collision_count(mesh_obj) + smes.get_simple_collision_count(mesh_obj))
+        if cnt == 0 and str(collision).strip().lower() != "none":
+            smes.set_convex_decomposition_collisions(mesh_obj, 8, 16, 100000)
+            cnt = int(smes.get_convex_collision_count(mesh_obj) + smes.get_simple_collision_count(mesh_obj))
+            if cnt > 0:
+                modified = True
+        if cnt > 0 and hasattr(smes, "set_collision_complexity"):
+            cur = smes.get_collision_complexity(mesh_obj) if hasattr(smes, "get_collision_complexity") else None
+            if cur == unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE:
+                smes.set_collision_complexity(mesh_obj, unreal.CollisionTraceFlag.CTF_USE_DEFAULT)
+                modified = True
+    else:
+        try:
+            bs = mesh_obj.get_editor_property("body_setup")
+            if bs is not None and bs.get_editor_property("collision_trace_flag") == unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE:
+                if hasattr(bs, "modify"):
+                    bs.modify()
+                bs.set_editor_property("collision_trace_flag", unreal.CollisionTraceFlag.CTF_USE_DEFAULT)
+                modified = True
+        except Exception:
+            pass
+    if modified and save:
+        try:
+            pkg = mesh_obj.get_path_name().split(".")[0]
+            if pkg:
+                unreal.EditorAssetLibrary.save_asset(pkg)
+        except Exception:
+            pass
+    return cnt, modified
+
+
 class UEBHelpers:
     """Ergonomic helpers injected as `ueb` into every `exec` call (cm, +X fwd, +Y right, +Z up)."""
 
@@ -486,6 +531,52 @@ class UEBHelpers:
         smc.set_material(int(slot), mat)
         return {"actor": a.get_actor_label(), "slot": int(slot), "material": mpath}
 
+    def set_physics(self, actor_or_label, simulate=True, mass_kg=None,
+                    linear_damping=None, angular_damping=None,
+                    profile="PhysicsActor", ccd=None, enable_gravity=True, save_mesh=True):
+        """Enable/configure rigid-body Chaos physics on an actor's mesh component.
+
+        When `simulate=True`, ensures the underlying StaticMesh has simple/convex collision
+        and uses `CTF_USE_DEFAULT` (not `CTF_USE_COMPLEX_AS_SIMPLE`, which blocks simulation),
+        switches component mobility to `MOVABLE`, applies collision profile, mass override,
+        damping, and optional CCD, and records `_modify()` for 1:1 undo.
+        """
+        a = _as_actor(actor_or_label)
+        comp = a.get_component_by_class(unreal.StaticMeshComponent)
+        if comp is None:
+            comp = a.get_component_by_class(unreal.PrimitiveComponent)
+        if comp is None:
+            raise ValueError(f"Actor '{a.get_actor_label()}' has no PrimitiveComponent")
+
+        mesh_fixed = False
+        if simulate and isinstance(comp, unreal.StaticMeshComponent):
+            sm = comp.get_editor_property("static_mesh")
+            if sm is not None:
+                _cnt, mesh_fixed = _ensure_mesh_physics_collision(sm, save=save_mesh)
+
+        _modify(a, comp)
+        if simulate:
+            comp.set_mobility(unreal.ComponentMobility.MOVABLE)
+        if profile is not None:
+            comp.set_collision_profile_name(unreal.Name(str(profile)))
+        comp.set_simulate_physics(bool(simulate))
+        comp.set_enable_gravity(bool(enable_gravity))
+        if mass_kg is not None:
+            comp.set_mass_override_in_kg(unreal.Name(""), float(mass_kg), True)
+        if linear_damping is not None:
+            comp.set_linear_damping(float(linear_damping))
+        if angular_damping is not None:
+            comp.set_angular_damping(float(angular_damping))
+        if ccd is not None:
+            comp.set_use_ccd(bool(ccd))
+        return {
+            "actor": a.get_actor_label(),
+            "simulate": bool(simulate),
+            "mass_kg": float(mass_kg) if mass_kg is not None else None,
+            "profile": str(profile) if profile is not None else None,
+            "mesh_collision_fixed": bool(mesh_fixed),
+        }
+
     def import_usd(self, usd_path, destination_root="/Game/SimReady", name=None,
                    collision="convex_hull", collapse_kinds=255, merge_multipart=True, replace=False):
         """Import a .usd/.usda/.usdc file as reusable StaticMesh + Material + Texture assets.
@@ -510,14 +601,9 @@ class UEBHelpers:
         merged_pkg = f"{dest}/SM_{sub}"
         smes = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
 
-        def _ensure_collision(mesh_obj):
-            if smes is None or mesh_obj is None:
-                return 0
-            cnt = smes.get_convex_collision_count(mesh_obj) + smes.get_simple_collision_count(mesh_obj)
-            if cnt == 0 and str(collision).strip().lower() != "none":
-                smes.set_convex_decomposition_collisions(mesh_obj, 8, 16, 100000)
-                cnt = smes.get_convex_collision_count(mesh_obj) + smes.get_simple_collision_count(mesh_obj)
-            return int(cnt)
+        def _ensure_collision(mesh_obj, save=False):
+            cnt, _fixed = _ensure_mesh_physics_collision(mesh_obj, collision=collision, save=save)
+            return cnt
 
         def _mesh_info(ap, obj):
             bb = obj.get_bounding_box()
@@ -547,14 +633,14 @@ class UEBHelpers:
             existing_merged = _ue.load_asset(merged_pkg)
             if isinstance(existing_merged, unreal.StaticMesh):
                 info = _mesh_info(merged_pkg, existing_merged)
-                info["collision_shapes"] = _ensure_collision(existing_merged)
+                info["collision_shapes"] = _ensure_collision(existing_merged, save=True)
                 return {"reused": True, "merged": True, "destination": dest,
                         "meshes": [info], "primary": info["path"]}
             if unreal.EditorAssetLibrary.does_directory_exist(dest):
                 existing = _scan_meshes(dest)
                 if len(existing) == 1 or (existing and not merge_multipart):
                     obj0 = _ue.load_asset(existing[0]["path"])
-                    existing[0]["collision_shapes"] = _ensure_collision(obj0)
+                    existing[0]["collision_shapes"] = _ensure_collision(obj0, save=True)
                     return {"reused": True, "merged": False, "destination": dest,
                             "meshes": existing, "primary": existing[0]["path"]}
 

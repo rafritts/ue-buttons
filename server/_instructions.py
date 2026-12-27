@@ -8,7 +8,7 @@ INSTRUCTIONS = """You are driving Unreal Engine 5.8 through **ue-buttons 2.0** �
    - Injects `unreal`, `math`, `random`, and `ueb` helpers (all cm, +X forward/north, +Y right/east, +Z up, `[yaw, pitch, roll]` deg):
      `ueb.actor`, `ueb.actors`, `ueb.tag`, `ueb.inspect`, `ueb.selection`, `ueb.looking_at`,
      `ueb.bounds`, `ueb.trace`, `ueb.trace_ground`, `ueb.rest_on`, `ueb.snap_flush` (9-point proud-trim raycast), `ueb.attach_socket`,
-     `ueb.spawn_asset`, `ueb.spawn_light`, `ueb.spawn_decal`, `ueb.material_instance`, `ueb.set_material`, `ueb.import_usd`, `ueb.modify`,
+     `ueb.spawn_asset`, `ueb.spawn_light`, `ueb.spawn_decal`, `ueb.material_instance`, `ueb.set_material`, `ueb.set_physics`, `ueb.import_usd`, `ueb.modify`,
      `ueb.compile_bp`, `ueb.read_bp_dsl`, `ueb.write_bp_dsl`, `ueb.feel`, `ueb.validate`, `ueb.expect`, `ueb.assets`.
    - Returns a compact ground-truth receipt: whole-outliner SPEC-16 `leveldiff` (`+added −removed ~changed`, OPPENHEIMER flag on deletions / big ΔZ / wide blast radius), scoped `validate` + `render`, stdout, and honest `rollback_survivors` if an undo leaves non-transactional artifacts behind.
    - Use `dry_run=True` to preview diff + validation and roll back; `strict=True` to auto-rollback if spatial validation fails.

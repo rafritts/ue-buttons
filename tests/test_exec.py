@@ -73,6 +73,30 @@ def _make_fake_unreal():
     class MaterialDomain:
         MD_SURFACE = "MD_SURFACE"
 
+    class CollisionTraceFlag:
+        CTF_USE_DEFAULT = "CTF_USE_DEFAULT"
+        CTF_USE_SIMPLE_AND_COMPLEX = "CTF_USE_SIMPLE_AND_COMPLEX"
+        CTF_USE_SIMPLE_AS_COMPLEX = "CTF_USE_SIMPLE_AS_COMPLEX"
+        CTF_USE_COMPLEX_AS_SIMPLE = "CTF_USE_COMPLEX_AS_SIMPLE"
+
+    class ComponentMobility:
+        STATIC = "STATIC"
+        STATIONARY = "STATIONARY"
+        MOVABLE = "MOVABLE"
+
+    class BodySetup:
+        def __init__(self, ctf=CollisionTraceFlag.CTF_USE_DEFAULT):
+            self.collision_trace_flag = ctf
+
+        def modify(self):
+            pass
+
+        def get_editor_property(self, name):
+            return getattr(self, name)
+
+        def set_editor_property(self, name, val):
+            setattr(self, name, val)
+
     class Object:
         def __init__(self, name="Obj", path=None):
             self._name = name
@@ -86,6 +110,16 @@ def _make_fake_unreal():
 
     class StaticMesh(Object):
         static_materials = []
+
+        def __init__(self, name="Obj", path=None, ctf=CollisionTraceFlag.CTF_USE_DEFAULT, convex=1):
+            super().__init__(name, path)
+            self.body_setup = BodySetup(ctf)
+            self._convex = convex
+
+        def get_editor_property(self, name):
+            if name == "body_setup":
+                return self.body_setup
+            raise AttributeError(name)
 
         def get_num_triangles(self, _lod=0):
             return 12
@@ -178,6 +212,14 @@ def _make_fake_unreal():
             super().__init__(name)
             self.static_mesh = StaticMesh("SM_Box")
             self.materials = {0: Material("M_Concrete", "/Game/Mats/M_Concrete.M_Concrete")}
+            self.mobility = ComponentMobility.STATIC
+            self.collision_profile = "BlockAll"
+            self.simulate_physics = False
+            self.enable_gravity = True
+            self.mass_kg = None
+            self.linear_damping = 0.01
+            self.angular_damping = 0.0
+            self.use_ccd = False
 
         def set_material(self, slot, mat):
             self.materials[slot] = mat
@@ -189,11 +231,41 @@ def _make_fake_unreal():
             return len(self.materials)
 
         def get_collision_profile_name(self):
-            return "BlockAll"
+            return self.collision_profile
+
+        def set_collision_profile_name(self, name):
+            self.collision_profile = str(name)
+
+        def set_mobility(self, mob):
+            self.mobility = mob
+
+        def set_simulate_physics(self, val):
+            self.simulate_physics = bool(val)
+
+        def is_simulating_physics(self):
+            return self.simulate_physics
+
+        def set_enable_gravity(self, val):
+            self.enable_gravity = bool(val)
+
+        def set_mass_override_in_kg(self, _bone, mass, override=True):
+            self.mass_kg = float(mass) if override else None
+
+        def set_linear_damping(self, val):
+            self.linear_damping = float(val)
+
+        def set_angular_damping(self, val):
+            self.angular_damping = float(val)
+
+        def set_use_ccd(self, val):
+            self.use_ccd = bool(val)
 
         def get_editor_property(self, name):
             if name == "static_mesh":
                 return self.static_mesh
+            if name in ("mobility", "simulate_physics", "enable_gravity", "mass_kg",
+                        "linear_damping", "angular_damping", "use_ccd", "collision_profile"):
+                return getattr(self, name)
             raise AttributeError(name)
 
     class DynamicMeshComponent(PrimitiveComponent):
@@ -406,7 +478,29 @@ def _make_fake_unreal():
         def is_in_play_in_editor(self):
             return state["in_pie"]
 
+    class StaticMeshEditorSubsystem:
+        def get_convex_collision_count(self, sm):
+            return getattr(sm, "_convex", 0)
+
+        def get_simple_collision_count(self, _sm):
+            return 0
+
+        def set_convex_decomposition_collisions(self, sm, *_args):
+            sm._convex = 4
+            return True
+
+        def get_collision_complexity(self, sm):
+            return sm.body_setup.collision_trace_flag
+
+        def set_collision_complexity(self, sm, flag):
+            sm.body_setup.collision_trace_flag = flag
+            return True
+
     class EditorAssetLibrary:
+        @staticmethod
+        def save_asset(path):
+            state.setdefault("saved_assets", []).append(path)
+            return True
         @staticmethod
         def load_asset(path):
             return state["assets"].get(path)
@@ -480,6 +574,7 @@ def _make_fake_unreal():
         EditorActorSubsystem: EditorActorSubsystem(),
         UnrealEditorSubsystem: UnrealEditorSubsystem(),
         LevelEditorSubsystem: LevelEditorSubsystem(),
+        StaticMeshEditorSubsystem: StaticMeshEditorSubsystem(),
     }
 
     u.Name = Name
@@ -496,6 +591,9 @@ def _make_fake_unreal():
     u.TraceTypeQuery = TraceTypeQuery
     u.DrawDebugTrace = DrawDebugTrace
     u.MaterialDomain = MaterialDomain
+    u.CollisionTraceFlag = CollisionTraceFlag
+    u.ComponentMobility = ComponentMobility
+    u.StaticMeshEditorSubsystem = StaticMeshEditorSubsystem
     u.Object = Object
     u.StaticMesh = StaticMesh
     u.MaterialInterface = MaterialInterface
@@ -854,6 +952,39 @@ class TestUEButtons2Runtime(unittest.TestCase):
         })
         self.assertTrue(res["success"], res)
         self.assertEqual(len(res["added"]), 4)
+
+    def test_set_physics_fixes_complex_as_simple_and_configures_body(self):
+        crate = fake_unreal.StaticMeshActor("PhysCrate", location=(0, 0, 50.5), extent=(30, 20, 12))
+        crate._components[0].static_mesh = fake_unreal.StaticMesh(
+            "SM_USD_Crate",
+            "/Game/SimReady/SM_USD_Crate.SM_USD_Crate",
+            ctf=fake_unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE,
+            convex=0,
+        )
+        fake_unreal._state["actors"].append(crate)
+        res = router.handle("exec", {
+            "label": "enable_physics",
+            "validate": False,
+            "code": (
+                "r = ueb.set_physics('PhysCrate', mass_kg=8.0, linear_damping=0.2, angular_damping=0.3, ccd=True)\n"
+                "assert r['mesh_collision_fixed'] is True\n"
+            ),
+        })
+        self.assertTrue(res["success"], res)
+        smc = crate._components[0]
+        self.assertEqual(smc.static_mesh._convex, 4)
+        self.assertEqual(
+            smc.static_mesh.body_setup.collision_trace_flag,
+            fake_unreal.CollisionTraceFlag.CTF_USE_DEFAULT,
+        )
+        self.assertEqual(smc.mobility, fake_unreal.ComponentMobility.MOVABLE)
+        self.assertEqual(smc.collision_profile, "PhysicsActor")
+        self.assertTrue(smc.simulate_physics)
+        self.assertEqual(smc.mass_kg, 8.0)
+        self.assertEqual(smc.linear_damping, 0.2)
+        self.assertEqual(smc.angular_damping, 0.3)
+        self.assertTrue(smc.use_ccd)
+        self.assertIn("/Game/SimReady/SM_USD_Crate", fake_unreal._state.get("saved_assets", []))
 
 
 if __name__ == "__main__":

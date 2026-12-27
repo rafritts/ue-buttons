@@ -49,7 +49,7 @@ def _canon(v, depth=0):
         if p.startswith(("/Game", "/Engine", "/Script")) and ":" not in p.rsplit(".", 1)[-1]:
             return "asset:" + p
         return "obj:" + v.get_name()
-    if isinstance(v, (unreal.Array, unreal.Set)):
+    if isinstance(v, (list, tuple, unreal.Array, unreal.Set)):
         if depth >= 2:
             return "<%s:%d>" % (type(v).__name__, len(v))
         return [_canon(x, depth + 1) for x in list(v)[:64]]
@@ -60,12 +60,26 @@ def _canon(v, depth=0):
             return "<map:%d>" % len(v)
     if isinstance(v, unreal.StructBase):
         try:
-            return _canon(list(v.to_tuple()), depth + 1)
+            et = v.export_text()
+            if isinstance(et, str) and et:
+                return et
         except Exception:
-            try:
-                return v.to_string()
-            except Exception:
-                return "<struct:%s>" % type(v).__name__
+            pass
+        try:
+            t = v.to_tuple()
+            if t:
+                return _canon(list(t), depth + 1)
+        except Exception:
+            pass
+        try:
+            s = v.to_string()
+            if s:
+                return s
+        except Exception:
+            pass
+        return "<struct:%s>" % type(v).__name__
+    if hasattr(unreal, "EnumBase") and isinstance(v, unreal.EnumBase):
+        return "%s.%s" % (type(v).__name__, getattr(v, "name", str(v)))
     return "<%s>" % type(v).__name__
 
 
