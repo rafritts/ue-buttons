@@ -10,7 +10,7 @@
         "server/main.py"
       ],
       "env": {
-        "UE_RC_HOST": "localhost"
+        "UE_RC_HOST": "127.0.0.1"
       }
     }
   }

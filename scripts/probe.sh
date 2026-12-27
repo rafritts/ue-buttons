@@ -4,7 +4,7 @@
 #   probe.sh py 'CODE'    — run editor Python, print LogOutput
 set -euo pipefail
 
-HOST="${UE_RC_HOST:-localhost}"
+HOST="${UE_RC_HOST:-127.0.0.1}"
 BASE="http://$HOST:30010"
 
 if [[ "${1:-}" == "py" ]]; then
@@ -17,7 +17,7 @@ body = json.dumps({
     "functionName": "ExecutePythonCommandEx",
     "parameters": {"PythonCommand": cmd, "PythonCommandExecutionMode": "ExecuteStatement"},
 }).encode()
-base = "http://%s:30010" % os.environ.get("UE_RC_HOST", "localhost")
+base = "http://%s:30010" % os.environ.get("UE_RC_HOST", "127.0.0.1")
 req = urllib.request.Request(base + "/remote/object/call", data=body,
                              headers={"Content-Type": "application/json"}, method="PUT")
 resp = json.load(urllib.request.urlopen(req, timeout=30))

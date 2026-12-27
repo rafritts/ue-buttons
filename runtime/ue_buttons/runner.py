@@ -1,9 +1,15 @@
 """Phased Python/`unreal` execution engine (`exec`) + `ueb` helper namespace.
 
-Mirrors blender-buttons' `extension/runner.py` adapted to UE 5.8 conventions (cm,
-+X forward/north, +Y right/east, +Z up, [yaw, pitch, roll] degrees) and ue-buttons'
-Prime Directive (honest rollback disclosure, SPEC-16 whole-outliner diff, scoped
-validate/render, and 1:1 editor transaction accounting).
+Mirrors blender-buttons 2.0's `extension/runner.py`, adapted to UE 5.8 conventions
+(cm, +X forward/north, +Y right/east, +Z up, [yaw, pitch, roll] degrees):
+  • Executes with `__name__ == "__main__"` (+ `__file__` and script dir on `sys.path`).
+  • Enforces the SPEC-15 external-mutation interlock before running (using SPEC-16
+    `leveldiff` with zero extra snapshots) and auto-syncs the clean baseline on commit.
+  • Wraps execution in ONE editor transaction (`ueb:<id> exec <label>`), brackets with
+    whole-outliner `leveldiff` (including OPPENHEIMER flags), and runs scoped `validate`
+    + `render` on ALL mutated non-scaffolding actors (including pre-existing level actors).
+  • Rolls back automatically on exception, `dry_run=True`, or `strict=True`, disclosing
+    any non-transactional survivors honestly.
 """
 import contextlib
 import io
@@ -20,16 +26,13 @@ from . import _state
 from . import _ue
 from . import asset as assetmod
 from . import deixis
+from . import history_ops
 from . import leveldiff
-from . import material as materialmod
 from . import relational
 from . import render as rendermod
 from . import rules as rulesmod
+from . import scene_ops
 from . import validate as validatemod
-
-# Engine scaffolding classes that auto-tagging must never stamp as `ueb`.
-_SCAFFOLD_PREFIXES = ("WorldPartition", "HLOD", "Landscape")
-_SCAFFOLD_EXACT = frozenset({"WorldSettings", "Brush", "LevelBounds"})
 
 _CARDINAL_DIRS = {
     "+X": (1.0, 0.0, 0.0),
@@ -70,9 +73,8 @@ def _as_actor(actor_or_label):
 
 
 def _ensure_tags(actor, extra_tags=None):
-    """Stamp `ueb` plus any extra tags on actor without duplicates; return newly added names."""
-    have = {str(t) for t in actor.tags}
-    cur = list(actor.tags)
+    have = {str(t) for t in getattr(actor, "tags", [])}
+    cur = list(getattr(actor, "tags", []))
     added = []
     want = [_ue.UEB_TAG]
     if extra_tags:
@@ -88,7 +90,6 @@ def _ensure_tags(actor, extra_tags=None):
 
 
 def _resolve_material(query):
-    """Resolve a material short name or /Game path to a loaded MaterialInterface asset."""
     if not query:
         raise ValueError("Material query cannot be empty")
     if isinstance(query, str) and query.startswith(("/Game/", "/Engine/")):
@@ -108,6 +109,55 @@ def _resolve_material(query):
     return mat, mpath
 
 
+def _create_material_instance(parent, name, textures=None, scalars=None, folder="/Game/UEB_Materials"):
+    """Author a MaterialInstanceConstant with upfront param validation and read-back check."""
+    if not parent or not name:
+        raise ValueError("material_instance requires parent and name")
+    p_mat, p_path = _resolve_material(parent)
+    mel = unreal.MaterialEditingLibrary
+    known_tex = {str(x) for x in mel.get_texture_parameter_names(p_mat)}
+    known_sca = {str(x) for x in mel.get_scalar_parameter_names(p_mat)}
+    textures = textures or {}
+    scalars = scalars or {}
+    bad_tex = [k for k in textures if k not in known_tex]
+    if bad_tex:
+        raise ValueError(f"Unknown texture param(s) {bad_tex} on '{p_path}'; known: {sorted(known_tex)}")
+    bad_sca = [k for k in scalars if k not in known_sca]
+    if bad_sca:
+        raise ValueError(f"Unknown scalar param(s) {bad_sca} on '{p_path}'; known: {sorted(known_sca)}")
+
+    resolved_tex = {}
+    for k, tq in textures.items():
+        tp, tc = assetmod._resolve_asset_path(tq, classes=["Texture2D", "Texture"])
+        if tp is None:
+            raise ValueError(f"Texture '{tq}' for '{k}' unresolved (candidates: {tc[:6]})")
+        tobj = _ue.load_asset(tp)
+        if tobj is None:
+            raise ValueError(f"Could not load texture '{tp}'")
+        resolved_tex[k] = (tobj, tp)
+
+    pkg_path = f"{folder.rstrip('/')}/{name}"
+    if unreal.EditorAssetLibrary.does_asset_exist(pkg_path):
+        mi = _ue.load_asset(pkg_path)
+    else:
+        at = unreal.AssetToolsHelpers.get_asset_tools()
+        mi = at.create_asset(
+            name, folder.rstrip("/"),
+            unreal.MaterialInstanceConstant,
+            unreal.MaterialInstanceConstantFactoryNew(),
+        )
+    if mi is None:
+        raise RuntimeError(f"Failed to create MaterialInstanceConstant '{pkg_path}'")
+    mel.set_material_instance_parent(mi, p_mat)
+    for k, (tobj, _tp) in resolved_tex.items():
+        mel.set_material_instance_texture_parameter_value(mi, unreal.Name(k), tobj)
+    for k, val in scalars.items():
+        mel.set_material_instance_scalar_parameter_value(mi, unreal.Name(k), float(val))
+    mel.update_material_instance(mi)
+    unreal.EditorAssetLibrary.save_asset(pkg_path)
+    return {"asset": pkg_path, "parent": p_path, "textures": list(resolved_tex), "scalars": dict(scalars)}
+
+
 def _norm_dir(direction):
     if isinstance(direction, str):
         key = direction.strip().upper()
@@ -124,7 +174,6 @@ def _norm_dir(direction):
 
 
 def _ortho_basis(d):
-    """Return orthonormal (u, v) spanning the plane perpendicular to unit vector d."""
     up = (0.0, 0.0, 1.0) if abs(d[2]) < 0.9 else (1.0, 0.0, 0.0)
     ux = up[1] * d[2] - up[2] * d[1]
     uy = up[2] * d[0] - up[0] * d[2]
@@ -142,7 +191,6 @@ def _dot(a, b):
 
 
 def _face_ray_origins(b, d, grid=3, push=0.5, inset=0.85):
-    """Generate grid×grid ray origins `push` cm inside the actor's face perpendicular to d."""
     mn, mx = b["min"], b["max"]
     corners = [
         (x, y, z)
@@ -179,13 +227,26 @@ def _face_ray_origins(b, d, grid=3, push=0.5, inset=0.85):
 class UEBHelpers:
     """Ergonomic helpers injected as `ueb` into every `exec` call (cm, +X fwd, +Y right, +Z up)."""
 
-    # ── lookup & tagging ──────────────────────────────────────────────────────
+    # ── lookup, inspection & deixis ───────────────────────────────────────────
     def actor(self, label):
         return _as_actor(label)
+
+    def actors(self, filter=None):
+        """All non-scaffolding level actors, optionally filtered by label/class substring."""
+        flt = (filter or "").strip().lower()
+        out = []
+        for a in _ue.level_actors():
+            if not flt or flt in a.get_actor_label().lower() or flt in a.get_class().get_name().lower():
+                out.append(a)
+        return out
 
     def tag(self, actor_or_label, *tags):
         a = _as_actor(actor_or_label)
         return _ensure_tags(a, tags)
+
+    def inspect(self, actor_or_label):
+        a = _as_actor(actor_or_label)
+        return scene_ops.inspect_actor(a.get_actor_label())
 
     def selection(self):
         return deixis.selection()
@@ -200,11 +261,11 @@ class UEBHelpers:
     def trace(self, start, end, ignore=None):
         return _ue.trace_hit(start, end, ignore=ignore)
 
-    def trace_ground(self, x, y, ignore=None):
-        return _ue.trace_ground(x, y, ignore=ignore)
+    def trace_ground(self, x, y, ignore=None, top=200000.0, bottom=-200000.0):
+        return _ue.trace_ground(x, y, ignore=ignore, top=top, bottom=bottom)
 
     def rest_on(self, actor_or_label, target=None, z=None, offset=None):
-        """Seat actor AABB bottom onto target top, explicit world z, or traced ground."""
+        """Seat actor AABB bottom onto target top, explicit world z, or indoor-safe traced ground."""
         a = _as_actor(actor_or_label)
         b = _ue.bounds(a)
         zmin = b["min"][2]
@@ -217,7 +278,10 @@ class UEBHelpers:
             off = 0.0 if offset is None else float(offset)
         else:
             cx, cy = b["center"][0], b["center"][1]
-            gz = _ue.trace_ground(cx, cy, ignore=a)
+            top_z = max(zmin + 5.0, b["center"][2])
+            gz = _ue.trace_ground(cx, cy, ignore=[a], top=top_z, bottom=zmin - 100000.0)
+            if gz is None:
+                gz = _ue.trace_ground(cx, cy, ignore=[a])
             if gz is None:
                 raise RuntimeError(f"No ground hit beneath '{a.get_actor_label()}' at ({cx:.1f}, {cy:.1f})")
             support_z = float(gz)
@@ -235,7 +299,7 @@ class UEBHelpers:
         }
 
     def snap_flush(self, actor_or_label, direction, max_dist=1000.0, offset=None, grid=3):
-        """Cast a grid×grid ray bundle from inside the actor's face along direction and stop on the proudest hit."""
+        """Cast a grid×grid ray bundle from inside the actor's face along direction; stop on proudest hit."""
         a = _as_actor(actor_or_label)
         d = _norm_dir(direction)
         b = _ue.bounds(a)
@@ -283,7 +347,6 @@ class UEBHelpers:
         }
 
     def attach_socket(self, child, parent, socket_name, snap=True):
-        """Attach child actor to parent actor's socket (for modular ship/mech/base hardpoints)."""
         c = _as_actor(child)
         p = _as_actor(parent)
         rule = unreal.AttachmentRule.SNAP_TO_TARGET if snap else unreal.AttachmentRule.KEEP_WORLD
@@ -297,7 +360,6 @@ class UEBHelpers:
 
     # ── spawning, lighting, decals & materials ────────────────────────────────
     def spawn_asset(self, asset_query, label, location=(0.0, 0.0, 0.0), yaw=0.0, ground=False, tags=None):
-        """Resolve a StaticMesh or Blueprint by name or /Game path, spawn tagged `ueb`, optionally ground-snap."""
         path, cands = assetmod._resolve_asset_path(asset_query)
         if path is None:
             if not cands:
@@ -318,7 +380,6 @@ class UEBHelpers:
 
     def spawn_light(self, kind, label, location, intensity=1000.0, color=(1.0, 1.0, 1.0),
                     rotation=(0.0, 0.0, 0.0), attenuation_radius=None, temperature=None, tags=None):
-        """Spawn a PointLight / SpotLight / RectLight / DirectionalLight tagged `ueb`."""
         k = str(kind).strip().lower()
         cls_name = _LIGHT_CLASSES.get(k)
         if cls_name is None:
@@ -358,7 +419,6 @@ class UEBHelpers:
 
     def spawn_decal(self, material_query, label, location, size=(200.0, 200.0, 100.0),
                     rotation=(0.0, -90.0, 0.0), sort_order=0, tags=None):
-        """Spawn a Deferred DecalActor with resolved material, size (cm), rotation [yaw, pitch, roll]."""
         mat, _mpath = _resolve_material(material_query)
         a = _ue.actor_subsystem().spawn_actor_from_class(
             unreal.DecalActor,
@@ -382,18 +442,9 @@ class UEBHelpers:
         return a
 
     def material_instance(self, parent, name, textures=None, scalars=None, folder="/Game/UEB_Materials"):
-        """Author a MaterialInstanceConstant via the `material` verb."""
-        return materialmod.handle({
-            "op": "instance",
-            "parent": parent,
-            "name": name,
-            "textures": textures or {},
-            "scalars": scalars or {},
-            "folder": folder,
-        })
+        return _create_material_instance(parent, name, textures=textures, scalars=scalars, folder=folder)
 
     def set_material(self, actor_or_label, material_query, slot=0):
-        """Assign a material (by short name or /Game path) to slot of actor's StaticMeshComponent."""
         a = _as_actor(actor_or_label)
         mat, mpath = _resolve_material(material_query)
         smc = a.get_component_by_class(unreal.StaticMeshComponent)
@@ -401,6 +452,29 @@ class UEBHelpers:
             raise ValueError(f"Actor '{a.get_actor_label()}' has no StaticMeshComponent")
         smc.set_material(int(slot), mat)
         return {"actor": a.get_actor_label(), "slot": int(slot), "material": mpath}
+
+    # ── Blueprint DSL & compile helpers (UE 5.8 EditorToolset) ────────────────
+    def compile_bp(self, bp_path):
+        bp = _ue.load_asset(bp_path)
+        if bp is None:
+            raise ValueError(f"Blueprint '{bp_path}' not found")
+        unreal.BlueprintEditorLibrary.compile_blueprint(bp)
+        status = str(bp.get_editor_property("status")).split(".")[-1]
+        return {"blueprint": bp_path, "status": status, "ok": "ERROR" not in status.upper()}
+
+    def read_bp_dsl(self, bp_path, graph_name="EventGraph"):
+        from editor_toolset.toolsets.blueprint import BlueprintTools
+        bp = _ue.load_asset(bp_path)
+        if bp is None:
+            raise ValueError(f"Blueprint '{bp_path}' not found")
+        return BlueprintTools.read_graph_dsl(bp, graph_name)
+
+    def write_bp_dsl(self, bp_path, dsl, graph_name="EventGraph"):
+        from editor_toolset.toolsets.blueprint import BlueprintTools
+        bp = _ue.load_asset(bp_path)
+        if bp is None:
+            raise ValueError(f"Blueprint '{bp_path}' not found")
+        return BlueprintTools.write_graph_dsl(bp, graph_name, dsl)
 
     # ── senses & verification ─────────────────────────────────────────────────
     def feel(self, op, **kwargs):
@@ -415,27 +489,21 @@ class UEBHelpers:
         return relational.feel({"op": op, **kwargs})
 
     def validate(self, targets=None, verbose=False):
-        return validatemod.run_validate(targets, verbose=verbose)
+        return validatemod.run_validate(targets, scene_wide=not targets, verbose=verbose)
 
     def expect(self, a, b, reason, check="penetration", max_depth=None):
         return validatemod.add_intent(a, b, reason, check=check, max_depth=max_depth)
 
-    def assets(self, query, kind="mesh"):
+    def assets(self, query, kind="any"):
         return assetmod.handle({"op": "find", "query": query, "kind": kind})
 
 
-def _is_scaffold_actor(actor):
-    cls = actor.get_class().get_name()
-    return cls.startswith(_SCAFFOLD_PREFIXES) or cls in _SCAFFOLD_EXACT
-
-
 def _auto_tag_new_actors(before_keys):
-    """Stamp `ueb` on newly spawned non-scaffolding actors inside the active transaction."""
     tagged = []
     for a in _ue.all_actors():
         if leveldiff._key(a) in before_keys:
             continue
-        if _is_scaffold_actor(a):
+        if _ue.is_scaffold(a):
             continue
         if _ensure_tags(a):
             tagged.append(a.get_actor_label())
@@ -443,35 +511,30 @@ def _auto_tag_new_actors(before_keys):
 
 
 def _rollback(before_keys, mode):
-    """Undo the single exec transaction and verify whether any newly created actors survived."""
     _ue.undo(1)
     post_rb = leveldiff.snapshot(mode)
     survivors = sorted(post_rb[k]["label"] for k in post_rb if k not in before_keys)
     return (len(survivors) == 0), survivors
 
 
-def _collect_mutated_ueb(delta):
-    """Sorted labels of added + changed (non-housekeeping) ueb-tagged non-substrate actors."""
-    subs = _ue.substrate_labels()
+def _collect_mutated_actors(delta):
+    """Sorted labels of all added + changed non-scaffolding, non-substrate actors."""
     names = []
     seen = set()
-    candidates = [e["label"] for e in delta["added"]] + [
-        e["label"] for e in delta["changed"] if not e.get("housekeeping")
-    ]
+    candidates = [e["label"] for e in delta["added"]] + [e["label"] for e in delta["changed"]]
     for label in candidates:
-        if label in seen or label in subs:
+        if label in seen:
             continue
         seen.add(label)
         a = _ue.find_by_label(label)
-        if a is None:
+        if a is None or _ue.is_scaffold(a) or _ue.is_substrate(a):
             continue
-        if _ue.UEB_TAG in [str(t) for t in a.tags]:
-            names.append(label)
+        names.append(label)
     return sorted(names)
 
 
 def exec_script(params):
-    """Execute a Python/`unreal` phase script inside one transaction with diff, validate & rollback."""
+    """Execute a Python/`unreal` phase script inside one transaction with interlock, diff, validate & rollback."""
     code = params.get("code")
     path = params.get("path")
     label = (params.get("label") or "").strip()
@@ -483,27 +546,36 @@ def exec_script(params):
     verbose = bool(params.get("verbose", False))
 
     if bool(code) == bool(path):
-        return {"error": "Pass exactly one of `code` or `path`."}
+        return {"success": False, "error": "Pass exactly one of `code` or `path`."}
 
+    source_path = (params.get("source_path") or "").strip()
     abs_path = None
-    filename = "<ueb_exec>"
+    filename = source_path or "<ueb_exec>"
     if path:
         abs_path = os.path.abspath(os.path.expanduser(path))
         if not os.path.isfile(abs_path):
-            return {"error": f"Script file not found: {abs_path}"}
+            return {"success": False, "error": f"Script file not found: {abs_path}"}
         with open(abs_path, "r", encoding="utf-8") as fh:
             source = fh.read()
         filename = abs_path
         if not label:
-            label = f"exec {os.path.basename(abs_path)}"
+            label = os.path.basename(abs_path)
     else:
         source = str(code)
         if not label:
-            label = "exec inline"
+            label = os.path.basename(source_path) if source_path else "inline"
 
     mode = diff_mode or getattr(_state, "leveldiff_mode", None) or leveldiff.DEFAULT_MODE
     before_snap = leveldiff.snapshot(mode)
     before_keys = set(before_snap.keys())
+
+    # External-mutation interlock (zero extra snapshots: reuses before_snap!).
+    if not dry_run:
+        locked, _info = history_ops.detect_external_mutation(before_snap, mode)
+        if locked:
+            err = history_ops.lock_error(f"exec ({label})")
+            err["success"] = False
+            return err
 
     op_id = _state.reserve_op_id()
     txn_label = f"ueb:{op_id} exec {label}"
@@ -523,6 +595,8 @@ def exec_script(params):
         if script_dir and script_dir not in sys.path:
             sys.path.insert(0, script_dir)
             sys_path_added = True
+    elif source_path:
+        env["__file__"] = source_path
 
     buf = io.StringIO()
     err_msg = None
@@ -554,10 +628,12 @@ def exec_script(params):
     after_snap = leveldiff.snapshot(mode)
     delta = leveldiff.diff(before_snap, after_snap, verbose=verbose)
 
-    # Exception path: roll back cleanly and disclose any non-transactional survivors.
+    # Exception rollback path
     if err_msg is not None:
         rb_ok, survivors = _rollback(before_keys, mode)
         out = {
+            "success": False,
+            "executed": label,
             "error": err_msg,
             "traceback": tb_short,
             "duration_s": duration,
@@ -569,61 +645,55 @@ def exec_script(params):
             out["rollback_survivors"] = survivors
             out["warning"] = (
                 f"Undo did not remove {len(survivors)} non-transactional actor(s): "
-                f"{survivors[:10]} — delete them explicitly if unintended."
+                f"{survivors[:10]}"
             )
         return out
 
-    mutated_ueb = _collect_mutated_ueb(delta)
+    mutated = _collect_mutated_actors(delta)
     vres = None
     rline = None
-    if do_validate and mutated_ueb:
+    if do_validate and mutated:
         try:
-            vres = validatemod.run_validate(mutated_ueb)
+            vres = validatemod.run_validate(mutated)
         except Exception as ve:
             vres = {"passed": None, "line": f"validate: error ({ve})"}
         try:
-            rline = rendermod.render_line(mutated_ueb)
+            rline = rendermod.render_line(mutated)
         except Exception as re_err:
             rline = f"render: error ({re_err})"
 
-    # Dry-run path: report diff + validate, then roll back cleanly.
+    # Dry-run rollback path
     if dry_run:
         rb_ok, survivors = _rollback(before_keys, mode)
-        lines = []
-        if survivors:
-            lines.append(
-                f"⚠ dry_run undo left {len(survivors)} non-transactional actor(s): {survivors[:10]}"
-            )
-        if isinstance(vres, dict) and vres.get("line"):
-            lines.append(("" if vres.get("passed") else "⚠ ") + vres["line"])
-        if rline:
-            lines.append(rline)
-        lines.extend(leveldiff.render_lines(delta, mode, verbose=verbose))
         out = {
+            "success": True,
             "executed": label,
             "dry_run": True,
             "rolled_back": rb_ok,
             "rollback_reason": "dry_run",
             "duration_s": duration,
+            "mode": mode,
             "summary": delta["summary"],
             "added": [e["label"] for e in delta["added"]],
             "removed": [e["label"] for e in delta["removed"]],
-            "changed": [e["label"] for e in delta["changed"] if not e.get("housekeeping")],
-            "mutated_ueb": mutated_ueb,
-            "level_delta": delta,
+            "changed": [e["label"] for e in delta["changed"]],
+            "flag": delta.get("flag"),
+            "removed_note": delta.get("removed_note"),
             "stdout": stdout_text,
             "validate": vres,
             "render": rline,
-            "status": "\n".join(lines),
+            "level_delta": delta,
         }
         if survivors:
             out["rollback_survivors"] = survivors
         return out
 
-    # Strict validation rollback path.
+    # Strict validation rollback path
     if strict and isinstance(vres, dict) and vres.get("passed") is False:
         rb_ok, survivors = _rollback(before_keys, mode)
         out = {
+            "success": False,
+            "executed": label,
             "error": f"strict validation failed — rolled back: {vres.get('line', '')}",
             "rolled_back": rb_ok,
             "rollback_reason": "strict_validate",
@@ -636,71 +706,52 @@ def exec_script(params):
         if survivors:
             out["rollback_survivors"] = survivors
             out["warning"] = (
-                f"Undo did not remove {len(survivors)} non-transactional actor(s): {survivors[:10]}"
+                f"Undo did not remove {len(survivors)} non-transactional actor(s): "
+                f"{survivors[:10]}"
             )
         return out
 
-    # Commit path: maintain 1:1 history/undo invariant (only log when world changed).
+    # Commit path: log 1:1 with undo only when the world changed; auto-sync baseline
     any_change = bool(delta["added"] or delta["removed"] or delta["changed"])
-    focus = mutated_ueb[-1] if mutated_ueb else (
-        delta["added"][-1]["label"] if delta["added"] else None
-    )
     logged_id = None
+    census_warnings = []
     if any_change:
         logged_id = _state.log_op(
-            op_id, "exec", f"{label} ({delta['summary']})", f"ueb exec {label}"
+            op_id, "exec", f"{label} ({delta['summary']})", f"ueb:{op_id} exec {label}"
         )
-        _state.last_dispatch = {
-            "verb": "exec",
-            "op": None,
-            "subject": focus,
-            "id": logged_id,
-            "undoable": True,
-        }
-
-    # Build status block using verbs helpers (lazy import avoids circular import at reload).
-    from . import verbs as verbsmod
-
-    status_lines = []
-    if any_change:
-        for cl in rulesmod.census_lines():
-            status_lines.append("⚠ " + cl)
-    if isinstance(vres, dict) and vres.get("line"):
-        status_lines.append(("" if vres.get("passed") else "⚠ ") + vres["line"])
-    if rline:
-        status_lines.append(rline)
-    if any_change:
-        rg = validatemod.accrue_drift("add")
-        if rg:
-            status_lines.append("── re-ground (significant changes since the last checkpoint) ──")
-            status_lines.append(f"  scene: {rg['actor_count']} placed actor(s): {rg['actors']}")
-            if rg.get("spatial"):
-                status_lines.append(f"  spatial: {rg['spatial']}")
-            if rg["declared_holding"]:
-                status_lines.append(f"  intended contacts holding: {', '.join(rg['declared_holding'])}")
-            if rg["declared_vanished"]:
-                status_lines.append(f"  ⚠ intended contacts VANISHED: {', '.join(rg['declared_vanished'])}")
-        if getattr(_state, "follow", False) and focus:
-            try:
-                verbsmod._follow_camera(focus)
-            except Exception:
-                pass
-    status_lines.extend(verbsmod._block_lines({}, focus))
-    status_lines.extend(leveldiff.render_lines(delta, mode, verbose=verbose))
+        history_ops.set_clean_baseline(
+            after_snap, mode=mode,
+            ref={"op": logged_id, "label": label, "level": _ue.level_name()},
+        )
+        try:
+            census_warnings = rulesmod.census_lines()
+        except Exception:
+            census_warnings = []
+    elif _state.clean_snapshot is None:
+        # First read-only exec establishes the initial clean baseline so future human edits are tracked.
+        history_ops.set_clean_baseline(
+            after_snap, mode=mode,
+            ref={"op": None, "label": "initial baseline", "level": _ue.level_name()},
+        )
 
     out = {
+        "success": True,
         "executed": label,
         "op": logged_id,
         "duration_s": duration,
+        "mode": mode,
         "summary": delta["summary"],
         "added": [e["label"] for e in delta["added"]],
         "removed": [e["label"] for e in delta["removed"]],
-        "changed": [e["label"] for e in delta["changed"] if not e.get("housekeeping")],
-        "mutated_ueb": mutated_ueb,
+        "changed": [e["label"] for e in delta["changed"]],
+        "mutated": mutated,
+        "flag": delta.get("flag"),
+        "removed_note": delta.get("removed_note"),
         "stdout": stdout_text,
         "validate": vres,
         "render": rline,
-        "status": "\n".join(status_lines),
+        "census_warnings": census_warnings,
+        "level_delta": delta,
     }
     if auto_tagged:
         out["auto_tagged"] = auto_tagged

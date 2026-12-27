@@ -226,16 +226,20 @@ def gate(mesh_paths, usage, force=False, reissue="re-issue the same call"):
     return (None, notes)
 
 
+def _ifa_ismcs():
+    out = []
+    for a in _ue.all_actors():
+        if isinstance(a, unreal.InstancedFoliageActor):
+            out.extend(a.get_components_by_class(unreal.InstancedStaticMeshComponent))
+    return out
+
+
 # ── firing point 2: the status-block census ─────────────────────────────────────────
 def census_lines():
     """Level-wide census of every census-tier rule; one warning line per firing rule,
-    [] when the level is clean (silence, not a report — this is the warning channel).
-    Cheap after first classification: verdicts cache per material."""
-    from . import foliage
+    [] when the level is clean. Cheap after first classification: verdicts cache."""
     lines = []
-    # R1 at level scale — foliage.motion_census owns the walk over instanced
-    # components; its line format predates the table and is load-bearing (G40).
-    mc = foliage.motion_census()
+    mc = _instanced_motion_census()
     if mc:
         lines.append(mc)
     sc = _standalone_census()
@@ -244,27 +248,41 @@ def census_lines():
     return lines
 
 
+def _instanced_motion_census():
+    bad = []
+    for c in _ifa_ismcs():
+        if c.get_instance_count() == 0:
+            continue
+        try:
+            mesh = c.get_editor_property("static_mesh")
+        except Exception:
+            mesh = None
+        if mesh is not None and _r1_evidence(mesh):
+            bad.append(mesh.get_name())
+    if not bad:
+        return None
+    shown = ", ".join(sorted(set(bad))[:4])
+    return (f"pivot-WPO: {len(bad)} foliage component(s) wear pivot-anchored WPO — "
+            f"instances float rigidly under instancing (R1): {shown}")
+
+
 # ── firing point 3: the on-demand sweep (SPEC-08) ───────────────────────────────────
 def _instanced_pairings(stand_labels=None):
-    """The level's instanced usage, grouped per stand: {stand: {mesh_name: {mesh,
-    instances}}}. stand_labels of None = every stand; components without a ueb_scatter
-    tag group under '(untagged foliage)' so non-ueb foliage is counted, never skipped."""
-    from . import foliage
+    """The level's instanced usage, grouped per foliage actor/tag."""
     subjects = {}
-    for c in foliage._ifa_fismcs():
+    for c in _ifa_ismcs():
         n = c.get_instance_count()
         if n == 0:
             continue
-        stand = None
+        stand = "(foliage)"
         try:
             for t in c.get_editor_property("component_tags"):
                 s = str(t)
-                if s.startswith(foliage._FOLIAGE_TAG):
-                    stand = s[len(foliage._FOLIAGE_TAG):]
+                if s.startswith("ueb_scatter:"):
+                    stand = s[len("ueb_scatter:"):]
                     break
         except Exception:
             pass
-        stand = stand or "(untagged foliage)"
         if stand_labels is not None and stand not in stand_labels:
             continue
         mesh = c.get_editor_property("static_mesh")

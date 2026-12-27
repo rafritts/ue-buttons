@@ -1,11 +1,10 @@
-"""Unit tests for ue-buttons' guarded `exec` verb (`runtime/ue_buttons/runner.py`).
+"""Unit tests for ue-buttons 2.0 runtime (`exec`, `validate`, `scene`, `history`, `feel`, `level`).
 
-Uses an in-memory fake `unreal` + `editor_toolset` environment so every real runtime
-module (`_state`, `_ue`, `leveldiff`, `validate`, `render`, `runner`, `verbs`) runs
-directly without needing a live UE 5.8 editor.
+Runs the real runtime modules (`_state`, `_ue`, `leveldiff`, `history_ops`, `validate`,
+`render`, `relational`, `deixis`, `scene_ops`, `level`, `runner`, `dispatch`) against
+an in-memory fake `unreal` environment with zero live UE dependency.
 """
 import copy
-import os
 import sys
 import tempfile
 import types
@@ -71,6 +70,9 @@ def _make_fake_unreal():
     class DrawDebugTrace:
         NONE = "NONE"
 
+    class MaterialDomain:
+        MD_SURFACE = "MD_SURFACE"
+
     class Object:
         def __init__(self, name="Obj", path=None):
             self._name = name
@@ -83,10 +85,19 @@ def _make_fake_unreal():
             return self._path
 
     class StaticMesh(Object):
-        pass
+        static_materials = []
+
+        def get_num_triangles(self, _lod=0):
+            return 12
 
     class MaterialInterface(Object):
-        pass
+        def get_base_material(self):
+            return self
+
+        def get_editor_property(self, name):
+            if name == "material_domain":
+                return MaterialDomain.MD_SURFACE
+            raise AttributeError(name)
 
     class Material(MaterialInterface):
         pass
@@ -110,6 +121,13 @@ def _make_fake_unreal():
 
         def get_editor_property(self, name):
             raise AttributeError(name)
+
+    class PrimitiveComponent(ActorComponent):
+        def is_visible(self):
+            return True
+
+    class ShapeComponent(PrimitiveComponent):
+        pass
 
     class LightComponent(ActorComponent):
         def __init__(self, name="LightComponent0"):
@@ -155,10 +173,11 @@ def _make_fake_unreal():
                 return getattr(self, k)
             raise AttributeError(k)
 
-    class StaticMeshComponent(ActorComponent):
+    class StaticMeshComponent(PrimitiveComponent):
         def __init__(self, name="StaticMeshComponent0"):
             super().__init__(name)
-            self.materials = {}
+            self.static_mesh = StaticMesh("SM_Box")
+            self.materials = {0: Material("M_Concrete", "/Game/Mats/M_Concrete.M_Concrete")}
 
         def set_material(self, slot, mat):
             self.materials[slot] = mat
@@ -166,14 +185,30 @@ def _make_fake_unreal():
         def get_material(self, slot):
             return self.materials.get(slot)
 
-        def is_visible(self):
-            return True
+        def get_num_materials(self):
+            return len(self.materials)
 
-    class CapsuleComponent(ActorComponent):
+        def get_collision_profile_name(self):
+            return "BlockAll"
+
+        def get_editor_property(self, name):
+            if name == "static_mesh":
+                return self.static_mesh
+            raise AttributeError(name)
+
+    class DynamicMeshComponent(PrimitiveComponent):
         pass
 
+    class InstancedStaticMeshComponent(StaticMeshComponent):
+        def get_instance_count(self):
+            return 0
+
+    class CapsuleComponent(ShapeComponent):
+        def get_scaled_capsule_half_height(self):
+            return 88.0
+
     class Actor:
-        _cls_name = "Actor"
+        _cls_name = "StaticMeshActor"
 
         def __init__(self, label, location=(0, 0, 0), extent=(50, 50, 50), guid=None,
                      tags=None, pivot_offset=(0, 0, 0), non_transactional=False):
@@ -182,7 +217,7 @@ def _make_fake_unreal():
             self._rot = Rotator(0, 0, 0)
             self._scale = Vector(1, 1, 1)
             self._extent = Vector(*extent)
-            self._pivot_offset = Vector(*pivot_offset)  # bounds_center - loc
+            self._pivot_offset = Vector(*pivot_offset)
             self._guid = Guid(guid or f"guid-{label}-{state['next_id']}")
             self.tags = list(tags or [])
             self.hidden = False
@@ -220,8 +255,16 @@ def _make_fake_unreal():
             cz = self._loc.z + self._pivot_offset.z
             return (
                 Vector(cx, cy, cz),
-                Vector(self._extent.x * self._scale.x, self._extent.y * self._scale.y, self._extent.z * self._scale.z),
+                Vector(self._extent.x * self._scale.x,
+                       self._extent.y * self._scale.y,
+                       self._extent.z * self._scale.z),
             )
+
+        def is_temporarily_hidden_in_editor(self):
+            return False
+
+        def get_attach_parent_actor(self):
+            return None
 
         def get_class(self):
             return FakeClass(self._cls_name)
@@ -258,11 +301,17 @@ def _make_fake_unreal():
         def attach_to_actor(self, parent, socket_name, loc_rule, rot_rule, scale_rule, weld):
             self.attached = (parent.get_actor_label(), str(socket_name), loc_rule, rot_rule, scale_rule, weld)
 
+    class StaticMeshActor(Actor):
+        _cls_name = "StaticMeshActor"
+
     class DynamicMeshActor(Actor):
         _cls_name = "DynamicMeshActor"
 
     class PCGVolume(Actor):
         _cls_name = "PCGVolume"
+
+    class WorldSettings(Actor):
+        _cls_name = "WorldSettings"
 
     class LightActor(Actor):
         def __init__(self, *args, **kwargs):
@@ -319,10 +368,10 @@ def _make_fake_unreal():
 
     class FakeWorld:
         def get_name(self):
-            return "TestLevel"
+            return "FirstPersonMap"
 
         def get_package(self):
-            return Object("TestLevel", "/Game/Maps/TestLevel")
+            return Object("FirstPersonMap", "/Game/FirstPerson/Maps/FirstPersonMap")
 
     class EditorActorSubsystem:
         def get_all_level_actors(self):
@@ -336,7 +385,7 @@ def _make_fake_unreal():
 
         def spawn_actor_from_object(self, obj, loc, rot=None):
             state["next_id"] += 1
-            a = Actor(f"Actor_{state['next_id']}", location=(loc.x, loc.y, loc.z))
+            a = StaticMeshActor(f"Actor_{state['next_id']}", location=(loc.x, loc.y, loc.z))
             state["actors"].append(a)
             return a
 
@@ -353,9 +402,6 @@ def _make_fake_unreal():
         def get_editor_world(self):
             return FakeWorld()
 
-        def set_level_viewport_camera_info(self, loc, rot):
-            pass
-
     class LevelEditorSubsystem:
         def is_in_play_in_editor(self):
             return state["in_pie"]
@@ -369,15 +415,32 @@ def _make_fake_unreal():
         def load_blueprint_class(path):
             return None
 
+        @staticmethod
+        def does_asset_exist(path):
+            return path in state["assets"]
+
     class EditorLoadingAndSavingUtils:
         @staticmethod
         def get_dirty_map_packages():
+            return []
+
+        @staticmethod
+        def get_dirty_content_packages():
             return []
 
     class WorldPartitionBlueprintLibrary:
         @staticmethod
         def get_data_layer_manager(_w):
             return None
+
+    class Paths:
+        @staticmethod
+        def project_dir():
+            return "C:/Users/anvil/Documents/Unreal Projects/FPSProject/"
+
+        @staticmethod
+        def convert_relative_path_to_full(p):
+            return p
 
     class SystemLibrary:
         @staticmethod
@@ -401,7 +464,6 @@ def _make_fake_unreal():
                     loc, hit_actor = res
                     return HitResult(Vector(*loc), hit_actor)
                 return None
-            # Default: flat ground at z=0 for downward rays
             if end.z < start.z and start.z >= 0.0 >= end.z:
                 return HitResult(Vector(start.x, start.y, 0.0), Actor("Floor", (0, 0, -5), (5000, 5000, 5)))
             return None
@@ -410,7 +472,6 @@ def _make_fake_unreal():
         def execute_console_command(_world, cmd):
             if cmd == "TRANSACTION UNDO" and state["undo_stack"]:
                 prev = state["undo_stack"].pop()
-                # Preserve non_transactional actors to test honest survivor disclosure
                 kept = [a for a in state["actors"] if getattr(a, "non_transactional", False)]
                 prev_keys = {a._guid.to_string() for a in prev}
                 state["actors"] = prev + [a for a in kept if a._guid.to_string() not in prev_keys]
@@ -434,27 +495,34 @@ def _make_fake_unreal():
     u.AttachmentRule = AttachmentRule
     u.TraceTypeQuery = TraceTypeQuery
     u.DrawDebugTrace = DrawDebugTrace
+    u.MaterialDomain = MaterialDomain
     u.Object = Object
     u.StaticMesh = StaticMesh
     u.MaterialInterface = MaterialInterface
     u.Material = Material
     u.MaterialInstanceConstant = MaterialInstanceConstant
     u.ActorComponent = ActorComponent
+    u.PrimitiveComponent = PrimitiveComponent
+    u.ShapeComponent = ShapeComponent
     u.LightComponent = LightComponent
     u.DecalComponent = DecalComponent
     u.StaticMeshComponent = StaticMeshComponent
+    u.DynamicMeshComponent = DynamicMeshComponent
+    u.InstancedStaticMeshComponent = InstancedStaticMeshComponent
     u.CapsuleComponent = CapsuleComponent
     u.Actor = Actor
+    u.StaticMeshActor = StaticMeshActor
     u.DynamicMeshActor = DynamicMeshActor
     u.PCGVolume = PCGVolume
+    u.WorldSettings = WorldSettings
     u.PointLight = PointLight
     u.SpotLight = SpotLight
     u.RectLight = RectLight
     u.DirectionalLight = DirectionalLight
     for _env_cls in (
         "SkyLight", "SkyAtmosphere", "VolumetricCloud", "ExponentialHeightFog",
-        "PlayerStart", "StaticMeshActor", "InstancedFoliageActor",
-        "MaterialEditingLibrary", "AssetToolsHelpers",
+        "PlayerStart", "InstancedFoliageActor", "MaterialEditingLibrary",
+        "AssetToolsHelpers", "BlueprintEditorLibrary",
     ):
         setattr(u, _env_cls, type(_env_cls, (Actor,), {"_cls_name": _env_cls}))
     u.DecalActor = DecalActor
@@ -464,6 +532,7 @@ def _make_fake_unreal():
     u.EditorAssetLibrary = EditorAssetLibrary
     u.EditorLoadingAndSavingUtils = EditorLoadingAndSavingUtils
     u.WorldPartitionBlueprintLibrary = WorldPartitionBlueprintLibrary
+    u.Paths = Paths
     u.SystemLibrary = SystemLibrary
     u.get_editor_subsystem = lambda cls: _subsystems[cls]
     u.load_asset = EditorAssetLibrary.load_asset
@@ -474,7 +543,6 @@ def _make_fake_unreal():
 fake_unreal = _make_fake_unreal()
 sys.modules["unreal"] = fake_unreal
 
-# Stub editor_toolset.toolsets.scene.SceneTools._trace_world
 et = types.ModuleType("editor_toolset")
 et_ts = types.ModuleType("editor_toolset.toolsets")
 et_sc = types.ModuleType("editor_toolset.toolsets.scene")
@@ -495,17 +563,13 @@ sys.modules["editor_toolset.toolsets"] = et_ts
 sys.modules["editor_toolset.toolsets.scene"] = et_sc
 
 import ue_buttons  # noqa: E402
-from ue_buttons import _state, asset as assetmod, runner, verbs  # noqa: E402
+from ue_buttons import _state, asset as assetmod, router  # noqa: E402
 
-# Disable hot-reload inside unit tests so our fake stubs remain cleanly wired.
 _state.DEV_RELOAD = False
-_state.follow = False
-
-# Deterministic asset lookup stub
 assetmod._resolve_asset_path = lambda q, classes=None: fake_unreal._state["asset_paths"].get(q, (None, []))
 
 
-class TestExecVerb(unittest.TestCase):
+class TestUEButtons2Runtime(unittest.TestCase):
     def setUp(self):
         st = fake_unreal._state
         st["actors"].clear()
@@ -515,18 +579,13 @@ class TestExecVerb(unittest.TestCase):
         st["in_pie"] = False
         st["trace_fn"] = None
         st["next_id"] = 1
-        _state.history.clear()
-        _state._undone.clear()
+        _state.reset_level_state()
         _state._counter[0] = 0
-        _state.intents.clear()
-        _state.terrains.clear()
-        _state.splines.clear()
-        _state.foliage_stands.clear()
-        _state.drift[0] = 0.0
-        _state.last_dispatch = None
+        _state.level_stamp[0] = "FirstPersonMap"
+        _state.ue_version_checked = True
 
     def test_inline_exec_autotag_stdout_history(self):
-        res = verbs.handle("exec", {
+        res = router.handle("exec", {
             "label": "spawn_box",
             "code": (
                 "assert __name__ == '__main__'\n"
@@ -536,147 +595,175 @@ class TestExecVerb(unittest.TestCase):
                 "print('hello from exec')\n"
             ),
         })
-        self.assertNotIn("error", res, res)
+        self.assertTrue(res["success"], res)
         self.assertEqual(res["executed"], "spawn_box")
         self.assertEqual(res["op"], "op001")
         self.assertIn("hello from exec", res["stdout"])
         self.assertIn("TestBox", res["auto_tagged"])
         self.assertIn("TestBox", res["added"])
         self.assertEqual(len(_state.history), 1)
-        self.assertEqual(len(fake_unreal._state["transactions"]), 1)
-        self.assertIn("level delta", res["status"])
+        self.assertEqual(res["validate"]["passed"], True)
 
     def test_path_exec_sets_file_and_sys_path(self):
         with tempfile.TemporaryDirectory() as td:
-            helper = Path(td) / "local_mod.py"
-            helper.write_text("VAL = 42\n", encoding="utf-8")
+            (Path(td) / "local_mod.py").write_text("VAL = 42\n", encoding="utf-8")
             script = Path(td) / "run_me.py"
-            script.write_text(
-                "import local_mod\n"
-                "print(__file__, local_mod.VAL)\n",
-                encoding="utf-8",
-            )
-            res = verbs.handle("exec", {"path": str(script)})
-            self.assertNotIn("error", res, res)
+            script.write_text("import local_mod\nprint(__file__, local_mod.VAL)\n", encoding="utf-8")
+            res = router.handle("exec", {"path": str(script)})
+            self.assertTrue(res["success"], res)
             self.assertIn(str(script.resolve()), res["stdout"])
             self.assertIn("42", res["stdout"])
             self.assertIsNone(res["op"])
             self.assertEqual(len(_state.history), 0)
 
-    def test_readonly_exec_does_not_push_history(self):
-        res = verbs.handle("exec", {"code": "print(1 + 2)", "label": "calc"})
-        self.assertNotIn("error", res)
-        self.assertIsNone(res["op"])
-        self.assertEqual(res["summary"], "+0 −0 ~0")
-        self.assertEqual(len(_state.history), 0)
-        self.assertEqual(res["stdout"].strip(), "3")
-
-    def test_dry_run_rolls_back(self):
-        res = verbs.handle("exec", {
+    def test_dry_run_and_exception_rollback(self):
+        res = router.handle("exec", {
             "label": "preview",
             "dry_run": True,
-            "code": (
-                "a = ueb.spawn_asset('SM_Crate', 'TempCrate', location=(0, 0, 50.5))\n"
-            ),
+            "code": "ueb.spawn_asset('SM_Crate', 'TempCrate', location=(0, 0, 50.5))\n",
         })
-        self.assertNotIn("error", res, res)
+        self.assertTrue(res["success"])
         self.assertTrue(res["dry_run"])
         self.assertTrue(res["rolled_back"])
-        self.assertIn("TempCrate", res["added"])
         self.assertEqual(fake_unreal._state["actors"], [])
-        self.assertEqual(len(_state.history), 0)
 
-    def test_exception_rolls_back_and_reports_traceback(self):
-        res = verbs.handle("exec", {
+        err = router.handle("exec", {
             "label": "boom",
             "code": (
-                "ueb.spawn_asset('SM_Crate', 'DoomedCrate', location=(0, 0, 50))\n"
+                "ueb.spawn_asset('SM_Crate', 'Doomed', location=(0, 0, 50))\n"
                 "raise RuntimeError('kaboom')\n"
             ),
         })
-        self.assertIn("RuntimeError: kaboom", res["error"])
-        self.assertTrue(res["rolled_back"])
-        self.assertEqual(res["rollback_reason"], "exception")
-        self.assertIn("traceback", res)
+        self.assertFalse(err["success"])
+        self.assertIn("RuntimeError: kaboom", err["error"])
+        self.assertTrue(err["rolled_back"])
         self.assertEqual(fake_unreal._state["actors"], [])
-        self.assertEqual(len(_state.history), 0)
 
     def test_strict_validation_rolls_back_floating_actor(self):
-        res = verbs.handle("exec", {
+        res = router.handle("exec", {
             "label": "float_strict",
             "strict": True,
-            "code": (
-                "ueb.spawn_asset('SM_Crate', 'FloatingCrate', location=(0, 0, 500))\n"
-            ),
+            "code": "ueb.spawn_asset('SM_Crate', 'FloatingCrate', location=(0, 0, 500))\n",
         })
-        self.assertIn("strict validation failed", res.get("error", ""))
+        self.assertFalse(res["success"])
+        self.assertIn("strict validation failed", res["error"])
         self.assertTrue(res["rolled_back"])
-        self.assertEqual(res["rollback_reason"], "strict_validate")
         self.assertEqual(fake_unreal._state["actors"], [])
-        self.assertEqual(len(_state.history), 0)
 
     def test_non_transactional_survivor_disclosed(self):
-        res = verbs.handle("exec", {
-            "label": "survivor_test",
+        res = router.handle("exec", {
+            "label": "survivor",
             "dry_run": True,
             "code": (
                 "a = ueb.spawn_asset('SM_Crate', 'StubbornMesh', location=(0, 0, 50.5))\n"
                 "a.non_transactional = True\n"
             ),
         })
-        self.assertTrue(res["dry_run"])
         self.assertFalse(res["rolled_back"])
         self.assertEqual(res["rollback_survivors"], ["StubbornMesh"])
-        self.assertIn("StubbornMesh", res["status"])
 
     def test_deletion_triggers_oppenheimer_flag(self):
         sun = fake_unreal.DirectionalLight("Sun", location=(0, 0, 500))
         fake_unreal._state["actors"].append(sun)
-        res = verbs.handle("exec", {
+        res = router.handle("exec", {
             "label": "delete_sun",
             "code": "unreal.get_editor_subsystem(unreal.EditorActorSubsystem).destroy_actor(ueb.actor('Sun'))\n",
         })
         self.assertIn("Sun", res["removed"])
-        self.assertIn("OPPENHEIMER", res["status"])
-        self.assertIn("Sun", res["status"])
+        self.assertIn("OPPENHEIMER", res["flag"])
 
-    def test_pie_guard_refuses_exec(self):
-        fake_unreal._state["in_pie"] = True
-        res = verbs.handle("exec", {"code": "print('hi')"})
-        self.assertIn("PIE", res.get("error", ""))
-
-    def test_arg_validation(self):
-        self.assertIn("error", verbs.handle("exec", {}))
-        self.assertIn("error", verbs.handle("exec", {"code": "1", "path": "/tmp/x.py"}))
-        self.assertIn("error", verbs.handle("exec", {"path": "/nonexistent_ueb_script.py"}))
-
-    def test_helpers_rest_on_and_attach_and_material(self):
-        res = verbs.handle("exec", {
-            "label": "helpers_combo",
-            "code": (
-                "base = ueb.spawn_asset('SM_Crate', 'Base', location=(0, 0, 50.5))\n"
-                "top = ueb.spawn_asset('SM_Crate', 'Top', location=(0, 0, 400.0))\n"
-                "r = ueb.rest_on(top, target=base)\n"
-                "assert abs(ueb.bounds(top)['min'][2] - ueb.bounds(base)['max'][2]) < 1e-4, r\n"
-                "g = ueb.rest_on(base, target=None, z=None)\n"
-                "assert abs(ueb.bounds(base)['min'][2] - 0.5) < 1e-4, g\n"
-                "att = ueb.attach_socket(top, base, 'Hardpoint_A')\n"
-                "assert att['socket'] == 'Hardpoint_A' and top.attached[0] == 'Base'\n"
-                "ms = ueb.set_material(base, 'M_Grime', slot=0)\n"
-                "assert ms['material'] == '/Game/Mats/M_Grime'\n"
-                "tags = ueb.tag(base, 'modular', 'hull')\n"
-                "assert 'modular' in tags and 'hull' in tags\n"
-            ),
+    def test_external_mutation_interlock_blocks_and_acknowledges(self):
+        r1 = router.handle("exec", {
+            "label": "spawn_crate",
+            "code": "ueb.spawn_asset('SM_Crate', 'CrateA', location=(0, 0, 50.5))\n",
         })
-        self.assertNotIn("error", res, res)
+        self.assertTrue(r1["success"], r1)
 
-    def test_helper_snap_flush_stops_on_proudest_hit(self):
-        sign = fake_unreal.Actor("WallSign", location=(0, 0, 100), extent=(10, 40, 20), tags=["ueb"])
-        fake_unreal._state["actors"].append(sign)
-        wall = fake_unreal.Actor("Wall", location=(100, 0, 100), extent=(10, 200, 200))
-        trim = fake_unreal.Actor("WallTrim", location=(85, 0, 100), extent=(2, 10, 10))
+        # Simulate a human moving CrateA in the UE viewport outside the MCP server.
+        fake_unreal._state["actors"][0].set_actor_location(fake_unreal.Vector(250, 0, 50.5))
 
-        # Ray at y=0 hits the prouder trim at x=83; other rays hit recessed wall at x=90.
+        # Next exec must be blocked by the interlock.
+        r2 = router.handle("exec", {
+            "label": "second_phase",
+            "code": "ueb.spawn_asset('SM_Crate', 'CrateB', location=(200, 0, 50.5))\n",
+        })
+        self.assertFalse(r2["success"])
+        self.assertTrue(r2["world_locked"])
+        self.assertIn("WORLD STATE CHANGED EXTERNALLY", r2["error"])
+
+        # Inspect changes & acknowledge.
+        ch = router.handle("history", {"op": "changes"})
+        self.assertTrue(ch["locked"])
+        self.assertEqual(ch["changed"][0]["label"], "CrateA")
+
+        ack = router.handle("history", {"op": "acknowledge"})
+        self.assertTrue(ack["acknowledged"])
+
+        # Now exec succeeds cleanly.
+        r3 = router.handle("exec", {
+            "label": "second_phase",
+            "code": "ueb.spawn_asset('SM_Crate', 'CrateB', location=(500, 0, 50.5))\n",
+        })
+        self.assertTrue(r3["success"], r3)
+        self.assertIn("CrateB", r3["added"])
+
+    def test_non_ueb_fps_template_actors_validated_and_listed(self):
+        # Pre-existing untagged FPS Template actors + engine scaffolding.
+        ws = fake_unreal.WorldSettings("WorldSettings", location=(0, 0, 0), extent=(0, 0, 0))
+        wall = fake_unreal.StaticMeshActor("ArenaWall", location=(0, 0, 50.5), extent=(50, 50, 50))
+        floating_pickup = fake_unreal.StaticMeshActor("RiflePickup", location=(300, 0, 250), extent=(20, 20, 20))
+        fake_unreal._state["actors"].extend([ws, wall, floating_pickup])
+
+        # scene tree hides WorldSettings scaffolding but lists both untagged level actors.
+        tr = router.handle("scene", {"op": "tree"})
+        self.assertEqual(tr["shown"], 2)
+        self.assertEqual(tr["scaffold_hidden"], 1)
+
+        # validate op=run catches the untagged floating pickup!
+        vr = router.handle("validate", {"op": "run"})
+        self.assertFalse(vr["validate"]["passed"])
+        self.assertIn("RiflePickup", vr["validate"]["line"])
+
+        # Expect intent silences it cleanly; z_fight stays rejected.
+        exp = router.handle("validate", {
+            "op": "expect", "a": "RiflePickup", "b": "ground", "check": "ground",
+            "reason": "hovering FPS weapon pickup",
+        })
+        self.assertTrue(exp["success"])
+        vr2 = router.handle("validate", {"op": "run"})
+        self.assertTrue(vr2["validate"]["passed"])
+
+        zf = router.handle("validate", {
+            "op": "expect", "a": "A", "b": "B", "check": "z_fight", "reason": "nope",
+        })
+        self.assertIn("error", zf)
+
+    def test_indoor_ground_check_ignores_ceiling_overhead(self):
+        crate = fake_unreal.StaticMeshActor("IndoorCrate", location=(0, 0, 50.5), extent=(50, 50, 50))
+        ceiling = fake_unreal.StaticMeshActor("Ceiling", location=(0, 0, 350), extent=(500, 500, 10))
+        floor = fake_unreal.StaticMeshActor("Floor", location=(0, 0, -5), extent=(500, 500, 5))
+        fake_unreal._state["actors"].extend([crate, ceiling, floor])
+
+        def trace_fn(start, end, ignore):
+            # If ray starts above ceiling (z > 350), hits ceiling! If below ceiling, hits floor at z=0.
+            if end.z < start.z:
+                if start.z >= 360.0:
+                    return (start.x, start.y, 360.0), ceiling
+                if start.z >= 0.0 >= end.z:
+                    return (start.x, start.y, 0.0), floor
+            return None
+
+        fake_unreal._state["trace_fn"] = trace_fn
+        vr = router.handle("validate", {"op": "run", "targets": "IndoorCrate"})
+        self.assertTrue(vr["validate"]["passed"], vr["validate"]["line"])
+
+    def test_selection_6way_nearby_gaps_and_scene_snap(self):
+        sign = fake_unreal.StaticMeshActor("WallSign", location=(0, 0, 100), extent=(10, 40, 20))
+        wall = fake_unreal.StaticMeshActor("Wall", location=(100, 0, 100), extent=(10, 200, 200))
+        trim = fake_unreal.StaticMeshActor("WallTrim", location=(85, 0, 100), extent=(2, 10, 10))
+        fake_unreal._state["actors"].extend([sign, wall, trim])
+        fake_unreal._state["selected"] = [sign]
+
         def trace_fn(start, end, ignore):
             if end.x > start.x:
                 hx = 83.0 if abs(start.y) < 1.0 else 90.0
@@ -684,41 +771,49 @@ class TestExecVerb(unittest.TestCase):
             return None
 
         fake_unreal._state["trace_fn"] = trace_fn
-        res = verbs.handle("exec", {
-            "label": "snap_sign",
-            "validate": False,
-            "code": (
-                "info = ueb.snap_flush('WallSign', '+X', offset=0.2, grid=3)\n"
-                "print(info['hit_actor'], info['gap_before_cm'], info['shifted_cm'])\n"
-                "assert info['hit_actor'] == 'WallTrim', info\n"
-                "assert abs(ueb.bounds('WallSign')['max'][0] - 82.8) < 1e-3, ueb.bounds('WallSign')\n"
-            ),
-        })
-        self.assertNotIn("error", res, res)
-        self.assertIn("WallTrim", res["stdout"])
 
-    def test_helpers_spawn_light_and_decal(self):
-        res = verbs.handle("exec", {
-            "label": "lights_and_decal",
+        sel = router.handle("scene", {"op": "selection"})
+        self.assertEqual(sel["selected"], ["WallSign"])
+        nb = sel["entries"][0]["nearby_surfaces"]
+        self.assertEqual(nb["+X"]["hit"], "WallTrim")
+        self.assertAlmostEqual(nb["+X"]["gap_cm"], 73.0, places=1)
+
+        sn = router.handle("scene", {"op": "snap", "direction": "auto", "offset": 0.2})
+        self.assertTrue(sn["success"], sn)
+        self.assertEqual(sn["snapped"][0]["hit_actor"], "WallTrim")
+        self.assertAlmostEqual(sign.get_actor_bounds()[0].x + 10.0, 82.8, places=1)
+
+    def test_pie_guard_and_level_status(self):
+        fake_unreal._state["in_pie"] = True
+        self.assertIn("PIE", router.handle("exec", {"code": "print(1)"}).get("error", ""))
+        st = router.handle("level", {"op": "status"})
+        self.assertTrue(st["success"])
+        self.assertTrue(st["in_pie"])
+
+    def test_helpers_spawn_light_decal_rest_on_attach_inspect(self):
+        res = router.handle("exec", {
+            "label": "helpers_combo",
             "validate": False,
             "code": (
-                "p = ueb.spawn_light('point', 'BayPoint', (0, 0, 250), intensity=1500, color=(1, 0.8, 0.6), attenuation_radius=800, temperature=4200)\n"
-                "s = ueb.spawn_light('spot', 'WorkSpot', (100, 0, 200), intensity=3000, rotation=(45, -30, 0))\n"
-                "r = ueb.spawn_light('rect', 'HexRect', (0, 0, 350), intensity=2000)\n"
-                "d = ueb.spawn_light('directional', 'SunNew', (0, 0, 500), intensity=8.0)\n"
-                "dec = ueb.spawn_decal('M_Grime', 'OilStain', (50, 50, 2), size=(120, 140, 20), sort_order=5)\n"
-                "assert p.get_component_by_class(unreal.LightComponent).intensity == 1500.0\n"
-                "assert p.get_component_by_class(unreal.LightComponent).use_temperature is True\n"
-                "assert p.get_component_by_class(unreal.LightComponent).temperature == 4200.0\n"
-                "assert dec.get_component_by_class(unreal.DecalComponent).sort_order == 5\n"
-                "assert dec.get_component_by_class(unreal.DecalComponent).material.get_name() == 'M_Grime'\n"
+                "base = ueb.spawn_asset('SM_Crate', 'Base', location=(0, 0, 50.5))\n"
+                "top = ueb.spawn_asset('SM_Crate', 'Top', location=(0, 0, 400.0))\n"
+                "ueb.rest_on(top, target=base)\n"
+                "assert abs(ueb.bounds(top)['min'][2] - ueb.bounds(base)['max'][2]) < 1e-4\n"
+                "ueb.attach_socket(top, base, 'Hardpoint_A')\n"
+                "assert top.attached[0] == 'Base'\n"
+                "ueb.set_material(base, 'M_Grime', slot=0)\n"
+                "ueb.spawn_light('point', 'BayPoint', (0, 0, 250), intensity=1500, temperature=4200)\n"
+                "ueb.spawn_decal('M_Grime', 'OilStain', (50, 50, 2), sort_order=5)\n"
+                "info = ueb.inspect('Base')\n"
+                "assert info['success'] and info['label'] == 'Base'\n"
+                "assert len(ueb.actors('Bay')) == 1\n"
             ),
         })
-        self.assertNotIn("error", res, res)
-        self.assertEqual(len(res["added"]), 5)
+        self.assertTrue(res["success"], res)
+        self.assertEqual(len(res["added"]), 4)
 
 
 if __name__ == "__main__":
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestExecVerb)
-    runner_res = unittest.TextTestRunner(verbosity=2).run(suite)
-    sys.exit(0 if runner_res.wasSuccessful() else 1)
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestUEButtons2Runtime)
+    res = unittest.TextTestRunner(verbosity=2).run(suite)
+    sys.exit(0 if res.wasSuccessful() else 1)

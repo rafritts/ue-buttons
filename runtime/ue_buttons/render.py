@@ -265,15 +265,12 @@ def render_line(labels):
 
 
 def render_state(target):
-    """The on-demand deep-dive behind the one-line summary — `feel op=render_state
-    target=…`. Walks the full chain for one actor (or foliage stand) and returns the
-    per-link verdict + the fix. As `feel` is the detail behind the spatial line, this is
-    the detail behind the render line."""
-    if target in _state.foliage_stands:
-        return population_state(target)
+    """Walk the render gating chain for one actor (or InstancedFoliageActor)."""
     a = _ue.find_by_label(target)
     if a is None:
-        return {"error": f"no actor or population labelled '{target}'"}
+        return {"error": f"no actor labelled '{target}'"}
+    if isinstance(a, unreal.InstancedFoliageActor):
+        return _foliage_actor_state(a)
     w = walk_actor(a)
     lines = []
     for comp in w["components"]:
@@ -284,69 +281,22 @@ def render_state(target):
                          + (f" — {lk['detail']}" if lk["detail"] else ""))
     return {"target": target, "draws": w["draws"], "resident": w["resident"],
             "comps": w["comps"], "chain": lines,
-            "deferred": ["registered (link2: no binding)", "on-screen size (link8: view increment)"],
+            "deferred": ["registered (link2: no binding)", "on-screen size (link8: feel op=framing)"],
             "verdict": "DRAWS" if w["draws"] else f"WILL NOT DRAW — {w['first_break'][0]}"}
 
 
-# ── foliage stands (the motivating case: 6,236 reported, nothing drew) ─────
-
-def population_state(label):
-    """Walk a foliage stand: total instances and whether their components
-    are visible. This is the exact blindness that made the spec — a population correct in
-    every data probe that draws nothing. Registration is guaranteed by paint's foliage
-    path (G14), so the catchable failures here are 0-instances and hidden components."""
-    from . import foliage as foliagemod
-    tag = foliagemod._FOLIAGE_TAG + label
-    total, comps, hidden = 0, 0, 0
-    for c in foliagemod._ifa_fismcs():
-        if tag not in [str(t) for t in c.get_editor_property("component_tags")]:
-            continue
-        comps += 1
-        total += c.get_instance_count()
-        if not c.is_visible():
-            hidden += 1
-    if comps == 0:
-        return {"target": label, "kind": "population", "draws": False, "instances": 0,
-                "components": 0, "verdict": "WILL NOT DRAW — no registered foliage components "
-                "(nothing was committed) → foliage op=reseed"}
-    draws = total > 0 and hidden < comps
+def _foliage_actor_state(ifa):
+    comps = list(ifa.get_components_by_class(unreal.InstancedStaticMeshComponent))
+    total = sum(c.get_instance_count() for c in comps)
+    hidden = sum(1 for c in comps if not c.is_visible())
+    draws = total > 0 and hidden < len(comps)
     verdict = "DRAWS" if draws else (
-        "WILL NOT DRAW — 0 instances placed → widen region/relax rules" if total == 0
-        else f"WILL NOT DRAW — all {comps} components hidden → unhide foliage")
-    return {"target": label, "kind": "population", "draws": draws, "instances": total,
-            "components": comps, "hidden_components": hidden, "verdict": verdict}
-
-
-def population_line(label):
-    """The Sense-3 line for a foliage edit: the stand walked as it was committed."""
-    if not RENDER_FLOOR:
-        return "render: OFF — floor is down"
-    st = population_state(label)
-    if st.get("draws"):
-        return f"render: DRAWS — population '{label}' {st['instances']} instances / {st['components']} comps"
-    return "⚠ render: " + f"population '{label}' — {st['verdict']}"
-
-
-def grove_line(label):
-    """The Sense-3 line for a pcg grove (SPEC-10): the volume's live instance total, by
-    exception — the same motivating case as foliage (a grove correct in the registry that
-    draws nothing). A generated PCGVolume's ISM components are registered by the engine's
-    own generate path, so the catchable failure here is 0 instances."""
-    if not RENDER_FLOOR:
-        return "render: OFF — floor is down"
-    from . import pcg as pcgmod
-    vol = _ue.find_by_label(label)
-    if vol is None:
-        return f"⚠ render: grove '{label}' — no volume actor (WILL NOT DRAW)"
-    meta = getattr(_state, "pcg_volumes", {}).get(label)
-    if meta and meta.get("pending"):
-        return (f"render: grove '{label}' generating (async) — instances land on the "
-                f"editor's next tick; pcg op=generate label={label} again to collect")
-    total = pcgmod._instance_total(vol)
-    if total > 0:
-        return f"render: DRAWS — grove '{label}' {total} instances"
-    return (f"⚠ render: grove '{label}' — 0 instances (WILL NOT DRAW) → "
-            f"pcg op=regenerate label={label}")
+        "WILL NOT DRAW — 0 foliage instances" if total == 0
+        else f"WILL NOT DRAW — all {len(comps)} foliage components hidden"
+    )
+    return {"target": ifa.get_actor_label(), "kind": "foliage", "draws": draws,
+            "instances": total, "components": len(comps),
+            "hidden_components": hidden, "verdict": verdict}
 
 
 # ── link 1: streaming / residency (SPEC-03 §"scene gains streaming/residency") ──────
@@ -402,7 +352,7 @@ def streaming_report():
     except Exception:
         pass
     actors = []
-    for a in _ue.ueb_actors():
+    for a in _ue.level_actors():
         try:
             grid = str(a.get_editor_property("runtime_grid"))
             grid = None if grid in ("None", "") else grid
