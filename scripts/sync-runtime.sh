@@ -68,3 +68,31 @@ fi
 
 echo "synced runtime → $DEST"
 find "$DEST/ue_buttons" -name '*.py' | sort | sed "s|$DEST/||"
+
+# Hot-reload the package root inside a live UE editor (if reachable) so added/removed
+# submodules take effect immediately without an editor restart.
+HOST="${UE_RC_HOST:-127.0.0.1}"
+PORT="${UE_RC_PORT:-30010}"
+python3 - "$HOST" "$PORT" <<'EOF' 2>/dev/null || true
+import json, sys, urllib.request
+host, port = sys.argv[1], sys.argv[2]
+cmd = (
+    "import importlib, sys; "
+    "m = sys.modules.get('ue_buttons'); "
+    "m is not None and importlib.reload(m); "
+    "print('UEB_RELOAD>>>ok')"
+)
+body = json.dumps({
+    "objectPath": "/Script/PythonScriptPlugin.Default__PythonScriptLibrary",
+    "functionName": "ExecutePythonCommandEx",
+    "parameters": {"PythonCommand": cmd, "PythonCommandExecutionMode": "ExecuteStatement"},
+}).encode()
+req = urllib.request.Request(
+    f"http://{host}:{port}/remote/object/call",
+    data=body, headers={"Content-Type": "application/json"}, method="PUT",
+)
+resp = json.load(urllib.request.urlopen(req, timeout=3))
+out = "".join(l.get("Output", "") for l in resp.get("LogOutput", []))
+if "UEB_RELOAD>>>ok" in out:
+    print("hot-reloaded live ue_buttons package in UE editor")
+EOF

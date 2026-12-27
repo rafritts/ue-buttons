@@ -1,22 +1,16 @@
-"""Forced correctness floor + UE quality/lint sweep + bidirectional `expect` tripwires.
+"""Forced spatial correctness floor + lightweight quality lint + bidirectional `expect` tripwires.
 
-Operates on ALL non-scaffolding level actors (`_ue.level_actors()`), not just `ueb`-tagged
-actors, so pre-existing template/project maps (like FPS Template levels) are validated as
-first-class scenes.
+Operates on ALL non-scaffolding, non-substrate level actors (`_ue.level_actors()`),
+including pre-existing template/project maps.
 
 Three spatial floor checks:
-  • ground       — intent-laden. Downward trace from the actor's center (indoor-safe: won't
-                   hit ceilings above, hits StaticMesh floors/ramps/Landscape below).
-  • penetration  — intent-laden. AABB interpenetration depth + separating nudge; declarable
-                   via `expect` (optionally bounded by `max_depth`).
-  • z_fight      — INTENT-FREE (never suppressible). Coplanar overlapping faces or duplicate
-                   transforms.
+  • ground       — intent-laden. Indoor-safe 9-point downward trace from actor footprint.
+  • penetration  — intent-laden. Solid-mesh AABB interpenetration depth + separating nudge;
+                   declarable via `expect` (optionally bounded by `max_depth`).
+  • z_fight      — INTENT-FREE (never suppressible). Coplanar overlapping faces or duplicates.
 
-`op=lint` adds the UE quality layers:
-  • render gating chain (hidden/cull/empty or default materials)
-  • SPEC-07 asset×usage rules (R1 pivot-WPO instanced, R2 per-instance standalone, R3 plugin)
-  • Blueprint static compile-error scan (BS_ERROR)
-  • Engine `EditorValidatorSubsystem`
+`op=lint` adds render/material health (hidden/cull/empty or default materials) and a fast
+static Blueprint compile-error check (`BS_ERROR`).
 """
 import fnmatch
 import time
@@ -33,16 +27,11 @@ PEN_FLOOR = 1.0      # cm — interpenetration below this is contact noise
 COPLANAR = 0.2       # cm — coplanar face band
 GROUND_SEAT = 0.5    # cm — inside resting band, above coplanar band
 
-_INTENT_FREE = ("z_fight",)
 _LADEN = ("ground", "penetration")
 GROUND = "ground"
 
-_DEFAULT_MATERIALS = ("WorldGridMaterial", "DefaultMaterial")
-
 if not hasattr(_state, "intents"):
     _state.intents = []
-if not hasattr(_state, "drift"):
-    _state.drift = [0.0]
 
 
 # ── declared-intent registry (lives in never-reloaded _state.intents) ──────────
@@ -165,8 +154,7 @@ _NON_GROUNDED_CLASSES = frozenset({
 
 
 def _is_backdrop(actor):
-    """True for non-colliding sky domes / backdrop meshes (e.g. SM_SkySphere) that envelop
-    the entire level and must not trigger false penetration/z-fight findings."""
+    """True for non-colliding sky domes / backdrop meshes (e.g. SM_SkySphere)."""
     smcs = actor.get_components_by_class(unreal.StaticMeshComponent)
     if not smcs:
         return False
@@ -179,8 +167,7 @@ def _is_backdrop(actor):
         except Exception:
             pass
         try:
-            prof = str(c.get_collision_profile_name())
-            if prof != "NoCollision":
+            if str(c.get_collision_profile_name()) != "NoCollision":
                 all_no_col = False
         except Exception:
             all_no_col = False
@@ -188,9 +175,7 @@ def _is_backdrop(actor):
 
 
 def _is_spatial_prop(actor):
-    if _ue.is_scaffold(actor) or _ue.is_substrate(actor) or _is_backdrop(actor):
-        return False
-    return True
+    return not (_ue.is_scaffold(actor) or _ue.is_substrate(actor) or _is_backdrop(actor))
 
 
 def _spatial_actors(labels, actor_map=None, bounds_cache=None):
@@ -241,17 +226,13 @@ def _pen_depth(a_label, b_label):
 
 
 def _strict_ov(a, b, i):
-    """Overlap strictly above the coplanar band so rotated blocks touching at a shared
-    edge/corner (1e-5 cm float noise) don't fire bogus coplanar z-fight findings."""
     return (min(a["max"][i], b["max"][i]) - max(a["min"][i], b["min"][i])) > COPLANAR
 
 
 # ── the three spatial detectors ────────────────────────────────────────────────
 
 def _trace_support_z(actor, b, sx, sy, base_z):
-    """9-point (3×3) bottom-footprint downward trace (center + 4 edge midpoints + 4 corners
-    at 0.48 half-extent) returning the highest supporting surface z beneath the actor.
-    Catches thin hollow crate rims, slatted pallets, and table legs reliably."""
+    """9-point (3×3) bottom-footprint downward trace returning highest supporting surface Z."""
     top_z = max(base_z + 5.0, b["center"][2])
     bot_z = base_z - 100000.0
     hx = b["size"][0] * 0.48
@@ -267,26 +248,18 @@ def _trace_support_z(actor, b, sx, sy, base_z):
         z = _ue.trace_ground(px, py, ignore=[actor], top=top_z, bottom=bot_z)
         if z is not None:
             hits.append(z)
-    if not hits:
-        return None
-    return max(hits)
+    return max(hits) if hits else None
 
 
 def _ground_findings(scope, actor_map=None):
-    """Indoor-safe downward ground check: casts 9-point footprint traces from actor center Z
-    downward (ignoring self), hitting StaticMesh floors, slatted pallets, hollow crate rims,
-    ramps, or Landscape beneath without hitting ceilings overhead."""
     out, coplanar = [], []
     for lbl, b in scope:
         a = actor_map.get(lbl) if actor_map is not None else _ue.find_by_label(lbl)
-        if a is None:
-            continue
-        if a.get_class().get_name() in _NON_GROUNDED_CLASSES:
+        if a is None or a.get_class().get_name() in _NON_GROUNDED_CLASSES:
             continue
         sx, sy, base_z = _ue.support_point(a, b)
         gz = _trace_support_z(a, b, sx, sy, base_z)
         if gz is None:
-            # A foundation floor slab sitting at/below z=0 with nothing underneath is the floor.
             if base_z <= GROUND_EPS and max(b["size"][0], b["size"][1]) >= 400.0:
                 continue
             out.append({
@@ -319,7 +292,7 @@ def _ground_findings(scope, actor_map=None):
 
 
 def _solid_pairs(scope, neighbors, actor_map=None, pad=0.0):
-    """Fast X-axis sweep-and-prune over grounded solid actor pairs (avoids O(S×N²) UE scans)."""
+    """Fast X-axis sweep-and-prune over grounded solid actor pairs."""
     def _is_grounded_cls(lbl):
         a = actor_map.get(lbl) if actor_map is not None else _ue.find_by_label(lbl)
         return a is None or a.get_class().get_name() not in _NON_GROUNDED_CLASSES
@@ -331,18 +304,16 @@ def _solid_pairs(scope, neighbors, actor_map=None, pad=0.0):
     seen = set()
 
     for la, ba in solid_scope:
-        amin_x = ba["min"][0] - pad
-        amax_x = ba["max"][0] + pad
-        amin_y = ba["min"][1] - pad
-        amax_y = ba["max"][1] + pad
-        amin_z = ba["min"][2] - pad
-        amax_z = ba["max"][2] + pad
+        amin_x, amax_x = ba["min"][0] - pad, ba["max"][0] + pad
+        amin_y, amax_y = ba["min"][1] - pad, ba["max"][1] + pad
+        amin_z, amax_z = ba["min"][2] - pad, ba["max"][2] + pad
         for lb, bb in solid_nb:
             if bb["min"][0] > amax_x:
                 break
             if lb == la:
                 continue
-            if bb["max"][0] < amin_x or bb["max"][1] < amin_y or bb["min"][1] > amax_y or bb["max"][2] < amin_z or bb["min"][2] > amax_z:
+            if (bb["max"][0] < amin_x or bb["max"][1] < amin_y or bb["min"][1] > amax_y
+                    or bb["max"][2] < amin_z or bb["min"][2] > amax_z):
                 continue
             key = frozenset((la, lb))
             if key in seen:
@@ -542,11 +513,7 @@ def _render_line(zfight, ground, pen, verbose=False, excluded=0):
 
 
 def _expand_selectors(tokens, level_list=None):
-    """Expand actor selectors: exact labels, glob patterns (`SR_*`, `WH_*`), and `tag:<name>`.
-
-    Exact labels that don't exist are preserved as-is so callers still report `<label>: no such actor`.
-    Returns `(expanded_labels, unmatched_selectors)`.
-    """
+    """Expand actor selectors: exact labels, globs (`SR_*`, `WH_*`), and `tag:<name>`."""
     if not tokens:
         return [], []
     all_actors = list(level_list) if level_list is not None else list(_ue.level_actors())
@@ -641,7 +608,7 @@ def run_validate(touched_labels=None, scene_wide=False, verbose=False):
     }
 
 
-# ── UE quality & multi-layer lint sweep (`validate op=lint`) ───────────────────
+# ── lightweight quality lint sweep (`validate op=lint`) ────────────────────────
 
 def _floor_findings(fl):
     out = []
@@ -672,7 +639,6 @@ def _floor_findings(fl):
 
 
 def _render_and_material_findings(actor_labels=None):
-    """Check render gating chain and engine-default/empty materials across scoped actors."""
     out = []
     for a in _ue.level_actors():
         if _ue.is_substrate(a):
@@ -688,127 +654,45 @@ def _render_and_material_findings(actor_labels=None):
                 "source": f"render:{link}",
                 "subject": lbl,
                 "message": f"{lbl}: {link} — {detail}",
-                "next": f"feel op=render_state target={lbl}",
+                "next": detail.split("→", 1)[-1].strip() if "→" in detail else "fix renderability",
             })
     return out
 
 
-def _engine_findings(asset_paths, deadline):
-    findings, notes = [], []
-    if not asset_paths:
-        return findings, notes, 0, 0
-    try:
-        evs = unreal.get_editor_subsystem(unreal.EditorValidatorSubsystem)
-        ar = unreal.AssetRegistryHelpers.get_asset_registry()
-    except Exception:
-        return findings, notes, 0, 0
-    datas = []
-    for pth in asset_paths:
-        try:
-            ad = ar.get_asset_by_object_path(pth)
-        except Exception:
-            ad = None
-        if ad is not None and ad.is_valid():
-            datas.append(ad)
-    settings = unreal.ValidateAssetsSettings()
-    settings.set_editor_property("collect_per_asset_details", True)
-    settings.set_editor_property("show_if_no_failures", False)
-    checked, chunk = 0, 25
-    for i in range(0, len(datas), chunk):
-        if time.monotonic() > deadline:
-            notes.append(f"engine validators stopped at {checked}/{len(datas)} assets (budget)")
-            break
-        batch = datas[i:i + chunk]
-        n_bad, res = evs.validate_assets_with_settings(batch, settings)
-        checked += int(res.get_editor_property("num_checked"))
-        if not n_bad:
-            continue
-        try:
-            details = res.get_editor_property("assets_details")
-            items = details.items() if hasattr(details, "items") else []
-        except Exception:
-            items = []
-        extracted = 0
-        for key, d in items:
-            msgs, verdict = [], None
-            for prop in ("validation_errors", "validation_warnings"):
-                try:
-                    msgs += [str(t) for t in d.get_editor_property(prop)]
-                except Exception:
-                    pass
-            try:
-                verdict = str(d.get_editor_property("result"))
-            except Exception:
-                pass
-            if msgs or (verdict and "INVALID" in verdict.upper()):
-                extracted += 1
-                findings.append({
-                    "severity": "engine", "source": "engine-validator",
-                    "subject": str(key),
-                    "message": f"{key}: {verdict or 'flagged'} — {'; '.join(msgs) or 'no detail'}",
-                    "next": "open Message Log > Asset Check",
-                })
-        if extracted < n_bad:
-            findings.append({
-                "severity": "engine", "source": "engine-validator", "subject": "(batch)",
-                "message": f"{n_bad - extracted} asset(s) failed engine validation with no readable details",
-                "next": "open Message Log > Asset Check",
-            })
-    return findings, notes, checked, len(datas)
-
-
 def lint(p):
     from . import lint as runtimelint
-    from . import rules as rulesmod
 
     t0 = time.monotonic()
-    deadline = t0 + float(p.get("seconds") or 20.0)
     scope = (p.get("scope") or "all").strip()
-    stand_labels = actor_labels = None
+    actor_labels = None
     floor_targets = None
     notes = []
 
     if scope == "selection":
-        from . import deixis
-        sel = deixis.selection()
-        if not sel.get("selected"):
+        sel = [a for a in _ue.actor_subsystem().get_selected_level_actors()
+               if not isinstance(a, unreal.InstancedFoliageActor)]
+        if not sel:
             return {"error": "scope=selection but nothing is selected in the editor"}
-        actor_labels = {
-            e["label"] for e in sel.get("entries", [])
-            if e.get("class") != "InstancedFoliageActor"
-        }
-        stand_labels = set() if actor_labels else None
+        actor_labels = {a.get_actor_label() for a in sel}
         floor_targets = sorted(actor_labels)
     elif scope != "all":
         tokens = [s.strip() for s in scope.split(",") if s.strip()]
-        expanded, unmatched = _expand_selectors(tokens)
+        expanded, _unmatched = _expand_selectors(tokens)
         valid = [lbl for lbl in expanded if _ue.find_by_label(lbl) is not None]
         if not valid:
             return {"error": f"scope '{scope}' matched no actors in this level"}
         actor_labels = set(valid)
-        stand_labels = set()
         floor_targets = sorted(valid)
 
     # Layer 1: spatial floor
-    if floor_targets is None:
-        fl = run_validate(scene_wide=True, verbose=True)
-    elif floor_targets:
-        fl = run_validate(floor_targets, verbose=True)
-    else:
-        fl = None
-    floor = _floor_findings(fl) if fl else []
-    if fl:
-        notes.append(fl["line"])
+    fl = run_validate(scene_wide=(floor_targets is None), touched_labels=floor_targets, verbose=True)
+    floor = _floor_findings(fl)
+    notes.append(fl["line"])
 
     # Layer 2: render gating + default/empty materials
     rend_f = _render_and_material_findings(actor_labels)
 
-    # Layer 3: SPEC-07 asset×usage rules
-    rule_f, rule_notes, asset_paths, (swept, total_subj) = rulesmod.sweep(
-        stand_labels, actor_labels, deadline)
-    notes += rule_notes
-
-    # Layer 4: Blueprint compile-error pre-scan (BS_ERROR)
+    # Layer 3: Blueprint static compile-error scan (loaded/dirty /Game BPs)
     bp_f = []
     if scope == "all":
         try:
@@ -823,26 +707,14 @@ def lint(p):
         except Exception:
             pass
 
-    # Layer 5: Engine EditorValidatorSubsystem
-    eng_f, eng_notes, checked, total_assets = _engine_findings(asset_paths, deadline)
-    notes += eng_notes
-
-    findings = (
-        bp_f
-        + [f for f in rule_f if f["severity"] == "breaks"]
-        + [f for f in rule_f if f["severity"] == "degrades"]
-        + rend_f
-        + floor
-        + eng_f
-    )
+    findings = bp_f + rend_f + floor
     for i, f in enumerate(findings, 1):
         f["n"] = f"F{i}"
     n_breaks = sum(1 for f in findings if f["severity"] == "breaks")
-    n_eng = sum(1 for f in findings if f["severity"] == "engine")
-    n_degr = len(findings) - n_breaks - n_eng
+    n_degr = len(findings) - n_breaks
     summary = (
         "clean" if not findings
-        else f"{len(findings)} finding(s) — {n_breaks} breaks, {n_degr} degrades, {n_eng} engine"
+        else f"{len(findings)} finding(s) — {n_breaks} breaks, {n_degr} degrades"
     )
     return {
         "success": True,
@@ -853,9 +725,8 @@ def lint(p):
             "findings": findings,
             "notes": notes,
             "coverage": {
-                "subjects": f"{swept}/{total_subj}",
-                "engine_assets": f"{checked}/{total_assets}",
-                "seconds": round(time.monotonic() - t0, 1),
+                "checked": fl.get("checked", 0),
+                "seconds": round(time.monotonic() - t0, 2),
             },
         },
     }

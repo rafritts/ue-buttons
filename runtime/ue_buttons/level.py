@@ -1,5 +1,4 @@
-"""Level lifecycle (`status`, `save`, `open`, `new`, `streaming`) — dirty-guarded,
-project-agnostic, and free of legacy v1 shadow registries."""
+"""Level lifecycle (`status`, `save`, `open`, `new`) — dirty-guarded and project-agnostic."""
 import hashlib
 import os
 
@@ -8,7 +7,6 @@ import unreal
 from . import _state
 from . import _ue
 from . import history_ops
-from . import render as rendermod
 
 _WP_TEMPLATE = "/Engine/Maps/Templates/OpenWorld"
 _ENV_CLASSES = (
@@ -232,6 +230,4 @@ def handle(p):
         return _new(p)
     if op == "open":
         return _open(p)
-    if op == "streaming":
-        return {"success": True, **rendermod.streaming_report()}
-    return {"error": f"unknown level op '{op}'. known: status | save | open | new | streaming"}
+    return {"error": f"unknown level op '{op}'. known: status | save | open | new"}

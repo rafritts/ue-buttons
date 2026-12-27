@@ -1,23 +1,11 @@
-"""`play op=lint` — SPEC-09 runtime lint: PIE-based checks for defects that are invisible
-statically and only exist while the game runs (ensures on BeginPlay, over-budget frames,
-ground that doesn't hold under the pawn).
+"""`play op=lint` — two-call PIE runtime lint (logs, frame budget, Chaos physics settle)
+with a fast pre-PIE Blueprint compile guard.
 
-TWO-CALL, exactly like `play op=census` — and for two compounding reasons:
-  1. PIE spin-up is asynchronous (the game world does not exist in the dispatch that
-     requests Play), and
-  2. per-frame sampling REQUIRES the game thread to tick freely between start and read,
-     which a single blocking dispatch cannot allow (Python holds the game thread).
-So call 1 (editor) runs the STATIC pre-scan, starts Play, and arms the sampler; call 2
-(in PIE — `play` is B8-exempt) reads the samplers, ends Play, and returns findings.
-
-The pre-scan is not optional politeness: requesting Play with a compile-broken Blueprint
-throws a BLOCKING modal ("Blueprint Asset Compilation Error") that hangs the RC bridge on
-the game thread until a human clicks it — the two-call pattern would deadlock on call 2.
-So a defect that can be seen statically is caught statically here, before Play is ever
-requested; PIE is the last resort, never the first reach (SPEC-09 design refresh).
-
-Findings mirror SPEC-08: each carries severity + provenance + a ready-to-fire `next`
-(HATEOAS). Build order: logs (this file) → budget (this file) → traverse (next increment).
+TWO-CALL because PIE spin-up is asynchronous and per-frame / physics settle sampling
+requires the game thread to tick freely between start and collect:
+  • Call 1 (editor): static BP compile pre-scan (prevents PIE deadlock modal), arms
+    samplers / physics snapshot, starts Play.
+  • Call 2 (in PIE): collects findings, always stops Play, returns verdict.
 """
 import os
 import time
@@ -27,25 +15,16 @@ import unreal
 from . import _state
 from . import _ue
 
-_KNOWN_CHECKS = ("logs", "budget", "physics", "traverse")
+_KNOWN_CHECKS = ("logs", "budget", "physics")
 _DEFAULT_CHECKS = ["logs"]
 _SECONDS_DEFAULT = 10.0
-_SECONDS_CAP = 15.0            # G30: v1 keeps every run inside one HTTP dispatch's budget
+_SECONDS_CAP = 15.0
 
-# We drive UE from Python and do NOT author Blueprints, so the only Blueprints under our
-# own content roots are throwaway/WIP spikes — exactly the ones that break and deadlock
-# PIE. Marketplace/engine packs ship pre-compiled and are assumed clean; scanning all ~333
-# project Blueprints would be slow and would surface their pre-existing warnings as noise.
-_AUTHORED_ROOTS = ("UEB", "Maps")
-
-# Log lines the runtime tail treats as findings, most severe first. UE writes
-# "LogFoo: Error: msg" / "LogFoo: Warning: msg"; ensures surface as an explicit phrase.
 _LOG_ERROR_MARKERS = (": Error:", "Ensure condition failed", "Fatal error", "LogBlueprintUserMessages: Error")
 _LOG_WARN_MARKERS = (": Warning:",)
-_LOG_TAIL_SAMPLE = 12          # cap sampled lines per severity so a finding stays legible
+_LOG_TAIL_SAMPLE = 12
 
 
-# ── entry (routed from verbs._v_play when op=lint) ────────────────────────────────────
 def run(p):
     les = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     if les.is_in_play_in_editor():
@@ -53,35 +32,31 @@ def run(p):
     return _start(p, les)
 
 
-# ── call 1 (editor): pre-scan, arm samplers, begin Play ───────────────────────────────
 def _start(p, les):
     checks, unknown = _resolve_checks(p)
     if unknown:
         return {"error": f"unknown lint check(s) {unknown}. known: {list(_KNOWN_CHECKS)}"}
 
-    # STATIC pre-scan — always, regardless of requested checks: it guards the bridge from
-    # the compile-error modal deadlock, so it must run before begin_play unconditionally.
+    # Always guard PIE against compile-broken Blueprints (which throw a blocking modal).
     broken = _scan_broken_blueprints()
     if broken:
-        return {"lint": "blocked",
-                "verdict": "COMPILE ERRORS would block Play with a modal — refusing to "
-                           "start PIE (it would hang the bridge until a human clicks it)",
-                "findings": broken,
-                "next": "fix or delete the compile-broken Blueprint(s) above, then re-run "
-                        "play op=lint"}
-
-    if "traverse" in checks:
-        # traverse needs a route= spline and the game-world trace-walk (next increment).
-        return {"error": "the 'traverse' check is not built yet (SPEC-09 in build: "
-                         "logs + budget are live, traverse is the next increment). "
-                         "Run play op=lint checks=[logs,budget] for now."}
+        return {
+            "lint": "blocked",
+            "verdict": "COMPILE ERRORS would block Play with a modal — refusing to start PIE",
+            "findings": broken,
+            "next": "fix or delete the compile-broken Blueprint(s) above, then re-run play op=lint",
+        }
 
     seconds = min(float(p.get("seconds") or _SECONDS_DEFAULT), _SECONDS_CAP)
     log_path, log_offset = _log_cursor()
-    run_rec = {"checks": checks, "seconds": seconds,
-               "budget_ms": p.get("budget_ms"),
-               "log_path": log_path, "log_offset": log_offset,
-               "started": time.time()}
+    run_rec = {
+        "checks": checks,
+        "seconds": seconds,
+        "budget_ms": p.get("budget_ms"),
+        "log_path": log_path,
+        "log_offset": log_offset,
+        "started": time.time(),
+    }
 
     if "budget" in checks:
         _arm_sampler()
@@ -90,17 +65,18 @@ def _start(p, les):
 
     _state.lint_run = run_rec
     les.editor_request_begin_play()
-    return {"lint": "sampling", "checks": checks,
-            "note": f"PIE is running the lint window — call play op=lint AGAIN in ~{int(seconds)}s; "
-                    "that call reads the samplers, ends Play, and returns findings",
-            "pre_scan": "clean (no compile-broken authored Blueprints)"}
+    return {
+        "lint": "sampling",
+        "checks": checks,
+        "note": f"PIE is running the lint window — call play op=lint AGAIN in ~{int(seconds)}s; "
+                "that call reads the samplers, ends Play, and returns findings",
+        "pre_scan": "clean (no compile-broken loaded/dirty Blueprints)",
+    }
 
 
-# ── call 2 (in PIE): read samplers, end Play, return findings ─────────────────────────
 def _collect(p, les):
     run_rec = getattr(_state, "lint_run", None)
     if run_rec is None:
-        # Play was started outside op=lint — end it and reset rather than read stale state.
         _disarm_sampler()
         les.editor_request_end_play()
         return {"error": "no lint run in progress — Play was started outside op=lint. "
@@ -117,7 +93,6 @@ def _collect(p, les):
         phys_f, physics_checked = _physics_findings(run_rec)
         findings += phys_f
 
-    # teardown — ALWAYS, even if a check raised (B8: every run ends with Play stopped)
     _disarm_sampler()
     les.editor_request_end_play()
     _state.lint_run = None
@@ -125,74 +100,104 @@ def _collect(p, les):
     for i, f in enumerate(findings, 1):
         f["n"] = i
     phys_note = f" ({physics_checked} physics bodies settled)" if physics_checked is not None and not findings else ""
-    out = {"lint": "done", "checks": run_rec["checks"],
-           "window_seconds": elapsed,
-           "passed": not findings,
-           "findings": findings,
-           "verdict": (f"clean — nothing surfaced in the PIE window{phys_note}"
-                       if not findings else
-                       f"{len(findings)} runtime finding(s) in a {elapsed}s window")}
+    out = {
+        "lint": "done",
+        "checks": run_rec["checks"],
+        "window_seconds": elapsed,
+        "passed": not findings,
+        "findings": findings,
+        "verdict": (
+            f"clean — nothing surfaced in the PIE window{phys_note}"
+            if not findings else
+            f"{len(findings)} runtime finding(s) in a {elapsed}s window"
+        ),
+    }
     if physics_checked is not None:
         out["physics_checked"] = physics_checked
     return out
 
 
-# ── static pre-scan: compile-broken authored Blueprints ───────────────────────────────
+# ── static pre-scan: compile-broken loaded or dirty /Game Blueprints ──────────
+
 def _pkg_has_file(pn):
-    """True iff the package's .uasset actually exists on disk. A file-less asset is a
-    session phantom (deleted on disk but still loaded/registered in memory) — it can never
-    be a persistent play-blocking Blueprint, so the pre-scan must skip it or it reports a
-    zombie that a restart would clear."""
     if not pn.startswith("/Game/"):
-        return True   # engine/plugin content — assume real; not our authored scope anyway
+        return True
     content = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir())
     return os.path.exists(os.path.join(content, pn[len("/Game/"):] + ".uasset"))
 
 
-def _authored_blueprint_pkgs():
-    ar = unreal.AssetRegistryHelpers.get_asset_registry()
-    out = []
-    for a in ar.get_assets_by_class(
-            unreal.TopLevelAssetPath("/Script/Engine", "Blueprint"), True):
-        pn = str(a.package_name)
-        parts = pn.split("/")
-        if len(parts) > 2 and any(parts[2].startswith(r) or parts[2] == r
-                                  for r in _AUTHORED_ROOTS) and _pkg_has_file(pn):
-            out.append(pn)
-    return out
-
-
 def _scan_broken_blueprints():
-    """Compile each authored Blueprint and flag BS_ERROR. Compiling is how UE decides at
-    Play time, so this is the faithful check; it does not dirty the package (verified).
-    Near-free in practice — we author ~zero Blueprints, so this set is tiny."""
+    """Check all loaded or dirty /Game Blueprints for BS_ERROR (takes ~2ms, avoids loading
+    untouched marketplace packs while still guarding real gameplay BPs like the player)."""
     findings = []
-    for pn in _authored_blueprint_pkgs():
+    try:
+        ar = unreal.AssetRegistryHelpers.get_asset_registry()
+        bp_assets = ar.get_assets_by_class(
+            unreal.TopLevelAssetPath("/Script/Engine", "Blueprint"), True
+        )
+    except Exception:
+        return findings
+
+    try:
+        dirty_pkgs = {
+            pk.get_name()
+            for pk in unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages()
+        }
+    except Exception:
+        dirty_pkgs = set()
+
+    bp_err = getattr(unreal.BlueprintStatus, "BS_ERROR", None)
+    bp_dirty = getattr(unreal.BlueprintStatus, "BS_DIRTY", None)
+    bp_unknown = getattr(unreal.BlueprintStatus, "BS_UNKNOWN", None)
+
+    for ad in bp_assets:
+        pn = str(ad.package_name)
+        if not pn.startswith("/Game/"):
+            continue
+        is_dirty = pn in dirty_pkgs
+        aname = str(ad.asset_name)
+        bp = None
+        if hasattr(unreal, "find_object"):
+            try:
+                bp = unreal.find_object(None, f"{pn}.{aname}")
+            except Exception:
+                bp = None
+        if bp is None and is_dirty:
+            try:
+                bp = unreal.load_asset(pn)
+            except Exception:
+                bp = None
+        if bp is None or not isinstance(bp, unreal.Blueprint):
+            continue
+        if not is_dirty and not _pkg_has_file(pn):
+            continue
         try:
-            bp = unreal.load_asset(pn)
-            if not isinstance(bp, unreal.Blueprint):
-                continue
-            unreal.BlueprintEditorLibrary.compile_blueprint(bp)
-            if bp.get_editor_property("status") == unreal.BlueprintStatus.BS_ERROR:
+            st = bp.get_editor_property("status")
+            if is_dirty or st in (bp_dirty, bp_unknown):
+                unreal.BlueprintEditorLibrary.compile_blueprint(bp)
+                st = bp.get_editor_property("status")
+            if bp_err is not None and st == bp_err:
                 findings.append({
-                    "check": "logs", "severity": "error",
+                    "check": "logs",
+                    "severity": "error",
                     "summary": f"Blueprint has unresolved compile errors: {pn}",
                     "provenance": "static compile pre-scan (BlueprintStatus.BS_ERROR)",
-                    "next": f"open {pn} to fix the errors, or asset op=delete it if throwaway"})
+                    "next": f"fix compile errors in {pn} (via ueb.read_bp_dsl / ueb.compile_bp)",
+                })
         except Exception as e:
             findings.append({
-                "check": "logs", "severity": "warning",
+                "check": "logs",
+                "severity": "warning",
                 "summary": f"could not compile-check Blueprint {pn}: {type(e).__name__}",
                 "provenance": "static compile pre-scan (exception)",
-                "next": f"open {pn} in the editor to inspect it"})
+                "next": f"inspect {pn} in the editor",
+            })
     return findings
 
 
-# ── logs: runtime Output Log tail over the PIE window ─────────────────────────────────
+# ── logs: runtime Output Log tail over the PIE window ─────────────────────────
+
 def _active_log_path():
-    """The log file the running editor is writing to = newest-mtime real .log (backups and
-    the cef browser log excluded). Chosen over an in-process sink because a file read is
-    certain to work with no engine-callback plumbing."""
     log_dir = unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_log_dir())
     if not os.path.isdir(log_dir):
         return None
@@ -211,8 +216,6 @@ def _active_log_path():
 
 
 def _log_cursor():
-    """Byte offset at begin_play — call 2 reads the tail from here, so only the run
-    window's lines are scanned."""
     path = _active_log_path()
     if not path:
         return None, 0
@@ -227,8 +230,7 @@ def _log_tail_findings(run_rec):
     if not path or not os.path.exists(path):
         return [{"check": "logs", "severity": "warning",
                  "summary": "could not locate the active Output Log file",
-                 "provenance": "log-tail (no active .log resolved)",
-                 "next": "re-run; if it persists the log dir path may have changed"}]
+                 "provenance": "log-tail", "next": "re-run play op=lint"}]
     try:
         with open(path, "rb") as f:
             f.seek(run_rec.get("log_offset", 0))
@@ -236,7 +238,7 @@ def _log_tail_findings(run_rec):
     except OSError as e:
         return [{"check": "logs", "severity": "warning",
                  "summary": f"could not read the Output Log tail: {type(e).__name__}",
-                 "provenance": "log-tail (read error)", "next": "re-run play op=lint"}]
+                 "provenance": "log-tail", "next": "re-run play op=lint"}]
 
     errors, warnings = [], []
     for line in tail.splitlines():
@@ -250,20 +252,23 @@ def _log_tail_findings(run_rec):
         findings.append({
             "check": "logs", "severity": "error",
             "summary": f"{len(errors)} error/ensure line(s) in the PIE run window",
-            "provenance": f"Output Log tail ({os.path.basename(path)}, run window)",
+            "provenance": f"Output Log tail ({os.path.basename(path)})",
             "sample": errors[:_LOG_TAIL_SAMPLE],
-            "next": "read the sampled lines; each names its LogCategory + message to chase"})
+            "next": "read the sampled lines to trace the failing LogCategory",
+        })
     if warnings:
         findings.append({
             "check": "logs", "severity": "warning",
             "summary": f"{len(warnings)} warning line(s) in the PIE run window",
-            "provenance": f"Output Log tail ({os.path.basename(path)}, run window)",
+            "provenance": f"Output Log tail ({os.path.basename(path)})",
             "sample": warnings[:_LOG_TAIL_SAMPLE],
-            "next": "triage the sampled warnings; most are benign engine chatter"})
+            "next": "triage sampled warnings",
+        })
     return findings
 
 
-# ── budget: per-frame time sampling via the slate post-tick callback ──────────────────
+# ── budget: per-frame time sampling via slate post-tick callback ──────────────
+
 def _arm_sampler():
     _state.lint_frames = []
 
@@ -295,7 +300,7 @@ def _budget_findings(run_rec):
         return [{"check": "budget", "severity": "warning",
                  "summary": f"too few frames sampled ({len(frames)}) to judge frame time",
                  "provenance": "slate post-tick sampler",
-                 "next": "re-run with a longer seconds= so the sampler collects more frames"}]
+                 "next": "re-run with a longer seconds= window"}]
     ms = sorted(f * 1000.0 for f in frames)
     mean = sum(ms) / len(ms)
     p10 = ms[min(len(ms) - 1, int(round(0.10 * (len(ms) - 1))))]
@@ -304,7 +309,7 @@ def _budget_findings(run_rec):
     budget = run_rec.get("budget_ms")
     stats = {"frames": len(ms), "mean_ms": round(mean, 2),
              "p95_ms": round(p95, 2), "max_ms": round(ms[-1], 2)}
-    # Detect UE's unfocused background viewport throttle (flat ~8 fps = 125ms or ~3 fps = 333ms).
+    # Detect UE's unfocused background viewport throttle (~8 fps = 125ms or ~3 fps = 333ms).
     spread = p95 - p10
     bg_throttled = (
         spread <= 12.0
@@ -321,26 +326,25 @@ def _budget_findings(run_rec):
                  "stats": stats,
                  "next": "focus the UE viewport (or disable UseLessCPUInBackground) and re-run budget check"}]
     if budget is None:
-        # No declared budget → report the distribution, don't judge (not a finding).
         return [{"check": "budget", "severity": "info",
                  "summary": f"frame time over {len(ms)} frames: mean {stats['mean_ms']}ms, "
                             f"p95 {stats['p95_ms']}ms, max {stats['max_ms']}ms",
                  "provenance": "slate post-tick sampler (PIE window)",
                  "stats": stats,
-                 "next": "pass budget_ms= (e.g. 16.6 for 60fps) to turn this into a pass/fail check"}]
+                 "next": "pass budget_ms= (e.g. 16.6 for 60fps) for pass/fail check"}]
     if p95 > float(budget):
         return [{"check": "budget", "severity": "error",
                  "summary": f"over budget: p95 frame time {stats['p95_ms']}ms exceeds "
-                            f"the {budget}ms budget (mean {stats['mean_ms']}ms, max {stats['max_ms']}ms)",
+                            f"{budget}ms budget (mean {stats['mean_ms']}ms, max {stats['max_ms']}ms)",
                  "provenance": "slate post-tick sampler (PIE window)",
                  "stats": stats,
-                 "next": "profile the level near the pawn; reduce instance density or draw calls"}]
+                 "next": "profile near the pawn; reduce instance density or draw calls"}]
     return []
 
 
-# ── physics: Chaos rigid-body settle, fall-through, and uncooked-collision audit ──────
+# ── physics: Chaos rigid-body settle, fall-through, and uncooked-collision audit ─
+
 def _snapshot_physics_actors():
-    """Capture editor transforms + expected mass overrides for all physics-simulating actors."""
     snap = {}
     for a in _ue.all_actors():
         try:
@@ -369,15 +373,10 @@ def _snapshot_physics_actors():
 
 
 def _physics_findings(run_rec):
-    """Compare PIE physics actors against pre-PIE editor transforms after the settle window."""
     snap = run_rec.get("physics_snap") or {}
     if not snap:
         return [], 0
-    try:
-        ues = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
-        gw = ues.get_game_world()
-    except Exception:
-        gw = None
+    gw = _ue.game_world()
     if gw is None:
         return [{"check": "physics", "severity": "warning",
                  "summary": "could not resolve PIE game world for physics check",
@@ -445,7 +444,6 @@ def _physics_findings(run_rec):
     return findings, checked
 
 
-# ── shared ────────────────────────────────────────────────────────────────────────────
 def _resolve_checks(p):
     raw = p.get("checks")
     if not raw:

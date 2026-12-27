@@ -2,8 +2,8 @@
 
 `dispatch` reloads handler modules on every call when `DEV_RELOAD` is True so runtime
 edits land without an editor restart. This module holds session-lifetime state that must
-survive reloads: history, undo counters, SPEC-15 external-mutation interlock baseline,
-declared-intent tripwires, asset measurement cache, and async PIE handles.
+survive reloads: history, undo counters, external-mutation interlock baseline,
+declared-intent tripwires, and async PIE handles.
 """
 
 DEV_RELOAD = True
@@ -37,48 +37,18 @@ def last_op():
     return history[-1] if history else None
 
 
-# ── external-mutation interlock (SPEC-15, powered by SPEC-16 leveldiff) ────────
-# Stores the last committed whole-outliner snapshot so manual UE editor edits between
-# agent calls are detected before the next mutation and surfaced via history op=changes.
+# ── external-mutation interlock (powered by leveldiff) ─────────────────────────
 clean_snapshot = None     # {guid_key -> {label, cls, state}}
 clean_mode = None         # "full" | "spatial"
 baseline_ref = None       # {"op": op_id|None, "label": str, "level": str}
 world_locked = False
 lock_info = None          # {"since_op", "since_label", "added", "removed", "changed", "summary"}
-
-# Manual diff bracket (`scene op=snapshot` → `scene op=diff`)
-level_snapshot = None     # {"snap": ..., "mode": ..., "level": ...}
 leveldiff_mode = None     # None → leveldiff.DEFAULT_MODE
 
-# ── validate floor (SPEC-02) ───────────────────────────────────────────────────
+# ── validate floor declared intents ────────────────────────────────────────────
 intents = []              # [{check, a, b, reason, status, source, max_depth?, depth_at_decl?}]
-drift = [0.0]
 
-# ── asset measurement cache ────────────────────────────────────────────────────
-dims_cache = {}
-dims_cache_loaded = [False]
-
-
-def cache_dims(path, measured):
-    dims_cache[path] = measured
-    return measured
-
-
-def cached_dims(path):
-    return dims_cache.get(path)
-
-
-def invalidate_dims(paths=None):
-    if paths is None:
-        dims_cache.clear()
-    else:
-        for p in paths:
-            dims_cache.pop(p, None)
-
-
-# ── PIE / playtest / runtime lint / guards ─────────────────────────────────────
-playtest = None
-playtest_source = None
+# ── PIE / runtime lint / guards ────────────────────────────────────────────────
 lint_run = None
 lint_frames = []
 lint_sampler = None
@@ -90,17 +60,15 @@ ue_version_checked = False
 def reset_level_state():
     """Clear level-scoped history, intents, and interlock baseline on level transition."""
     global clean_snapshot, clean_mode, baseline_ref, world_locked, lock_info
-    global level_snapshot, pie_census_snap
+    global pie_census_snap
     n_ops, n_int = len(history), len(intents)
     history.clear()
     _undone.clear()
     intents.clear()
-    drift[0] = 0.0
     clean_snapshot = None
     clean_mode = None
     baseline_ref = None
     world_locked = False
     lock_info = None
-    level_snapshot = None
     pie_census_snap = None
     return n_ops, n_int

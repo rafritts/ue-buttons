@@ -1,4 +1,4 @@
-"""exec — primary phased Python/`unreal` authoring tool for ue-buttons 2.0."""
+"""exec — primary phased Python/`unreal` authoring tool for ue-buttons."""
 from pathlib import Path
 from typing import Literal
 
@@ -66,9 +66,6 @@ def _format_receipt(res: dict) -> str:
         more = f" (+{len(changed) - 10})" if len(changed) > 10 else ""
         lines.append(f"  ~ changed: {', '.join(changed[:10])}{more}")
 
-    for cw in res.get("census_warnings") or []:
-        lines.append(f"  ⚠ {cw}")
-
     v = res.get("validate")
     if isinstance(v, dict) and v.get("line"):
         mark = "  " if v.get("passed") else "  ⚠ "
@@ -94,20 +91,21 @@ def exec_tool(
     strict: tag(bool, "Roll back automatically if scoped spatial validation fails.") = False,
     validate: tag(bool, "Run scoped validate + render check on mutated actors.") = True,
     auto_tag: tag(bool, "Stamp `ueb` tag on newly spawned non-scaffolding actors.") = True,
-    diff_mode: tag(Literal["full", "spatial"] | None, "SPEC-16 diff fidelity ('full' property walk or 'spatial' transform+bounds).") = None,
+    diff_mode: tag(Literal["full", "spatial"] | None, "Diff fidelity ('full' property walk or 'spatial' transform+bounds).") = None,
     verbose: tag(bool, "Uncapped field diff in payload.") = False,
     timeout: tag(float, "HTTP timeout in seconds for long scripts.") = 120.0,
 ) -> str:
     """
-    Execute a guarded Python/`unreal` build phase inside UE 5.8.
+    Execute a guarded Python/`unreal` script inside UE 5.8/5.9.
 
     Runs with `__name__ == "__main__"`, injects `unreal`, `math`, `random`, and `ueb`
-    helpers (`actor`, `actors`, `tag`, `inspect`, `selection`, `looking_at`, `bounds`,
-    `trace`, `trace_ground`, `rest_on`, `snap_flush`, `attach_socket`, `spawn_asset`,
-    `spawn_light`, `spawn_decal`, `material_instance`, `set_material`, `set_physics`, `import_usd`, `modify`, `compile_bp`,
-    `read_bp_dsl`, `write_bp_dsl`, `feel`, `validate`, `expect`, `assets`).
+    helpers (`actor`, `actors`, `selection`, `tag`, `modify`, `assets`, `bounds`,
+    `solid_bounds`, `trace`, `trace_ground`, `rest_on`, `snap_flush`, `spawn_asset`,
+    `spawn_light`, `material_instance`, `set_material`, `set_physics`, `import_usd`,
+    `compile_bp`, `read_bp_dsl`, `write_bp_dsl`, `edit_bp_dsl`, `find_bp_nodes`,
+    `validate`, `expect`).
 
-    Wrapped in ONE editor transaction with SPEC-16 whole-outliner diff, external-mutation
+    Wrapped in ONE editor transaction with whole-outliner diff, external-mutation
     interlock, scoped `validate`/`render`, and rollback on error / `dry_run` / `strict`.
     """
     p = {
@@ -123,8 +121,6 @@ def exec_tool(
     if code:
         p["code"] = code
     elif path:
-        # In WSL→Windows setups the MCP server sees Linux paths (/home/...) that Windows
-        # UE Python cannot open. Read local files server-side and pass source + filename.
         local = Path(path).expanduser()
         if local.is_file():
             try:

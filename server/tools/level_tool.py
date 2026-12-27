@@ -1,4 +1,4 @@
-"""level — bridge/project status, dirty-guarded save/open/new, and World Partition streaming."""
+"""level — bridge/project/runtime status and dirty-guarded save/open/new."""
 import hashlib
 from pathlib import Path
 from typing import Literal
@@ -6,7 +6,7 @@ from typing import Literal
 from server._core import call_ue, mcp
 from ._common import tag, unknown
 
-_OPS = ["status", "save", "open", "new", "streaming"]
+_OPS = ["status", "save", "open", "new"]
 _REPO_RUNTIME_DIR = Path(__file__).resolve().parents[2] / "runtime" / "ue_buttons"
 
 
@@ -26,7 +26,7 @@ def _repo_runtime_hash() -> str | None:
 
 @mcp.tool(name="level")
 def level_tool(
-    op: Literal["status", "save", "open", "new", "streaming"] = "status",
+    op: Literal["status", "save", "open", "new"] = "status",
     path: tag(str, "[save/open/new] level asset path, e.g. '/Game/Maps/MyMap'.") = "",
     template: tag(str, "[new] optional template map path (default OpenWorld).") = "",
     save: tag(bool, "[open/new] save current dirty level before transitioning.") = False,
@@ -34,11 +34,10 @@ def level_tool(
     force: tag(bool, "[open/new] discard unsaved changes explicitly.") = False,
 ) -> str:
     """
-    Level lifecycle, bridge/project status, and World Partition streaming residency.
-      status    — UE version, active project dir, current level, dirty state, PIE, lock status.
-      save      — save current level and dirty packages (pass path= if Untitled).
+    Level lifecycle and bridge/project status.
+      status     — UE version, active project dir, current level, dirty state, PIE, lock & runtime sync status.
+      save       — save current level and dirty packages (pass path= if Untitled).
       open / new — load or create a level (refuses if unsaved unless save=True or force=True).
-      streaming — World Partition data layers and per-actor residency.
     """
     o = op.lower().strip()
     if o not in _OPS:
@@ -84,13 +83,4 @@ def level_tool(
     if o in ("open", "new"):
         rst = f"\n  {d['state_reset']}" if d.get("state_reset") else ""
         return f"✓ level {o}: {d.get('level')} (was {d.get('was')}){rst}"
-    if o == "streaming":
-        lines = [
-            f"streaming: partitioned={d.get('partitioned')}  layers={d.get('data_layer_count', 0)}  "
-            f"actors={len(d.get('actors') or [])}",
-            f"  note: {d.get('note', '')}",
-        ]
-        for lyr in d.get("data_layers") or []:
-            lines.append(f"  layer {lyr['layer']}: {lyr['effective_state']}")
-        return "\n".join(lines)
     return str(d)

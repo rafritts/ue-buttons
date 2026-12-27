@@ -1,20 +1,14 @@
-"""Central router for ue-buttons 2.0 (7 focused tools: exec, validate, feel, scene,
-play, history, level)."""
+"""Central router for ue-buttons (5 focused tools: exec, validate, play, history, level)."""
 import json
 
 import unreal
 
 from . import _state
 from . import _ue
-from . import deixis
 from . import history_ops
 from . import level as levelmod
 from . import lint as lintmod
-from . import playtest as playtestmod
-from . import relational
-from . import render as rendermod
 from . import runner as runnermod
-from . import scene_ops
 from . import validate as validatemod
 
 VERIFIED_UE = ("5.8", "5.9")
@@ -52,7 +46,7 @@ def _in_pie():
 
 
 def _play_census():
-    """Two-call editor-vs-PIE game-truth census (G36)."""
+    """Two-call editor-vs-PIE game-truth census."""
     les = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
     if not les.is_in_play_in_editor():
         snap = []
@@ -72,7 +66,7 @@ def _play_census():
         }
 
     snap = _state.pie_census_snap or {"always_loaded": []}
-    gw = deixis._game_world()
+    gw = _ue.game_world()
     if gw is None:
         return {"success": True, "census": "waiting", "note": "PIE game world not live yet — retry in ~1s"}
     game_actors = list(unreal.GameplayStatics.get_all_actors_of_class(gw, unreal.Actor))
@@ -114,42 +108,12 @@ def _v_play(p):
         return _play_census()
     if op == "lint":
         return lintmod.run(p)
-    if op == "where":
-        return deixis.pie_where()
-    if op == "playtest_enter":
-        return playtestmod.enter(p)
-    if op == "playtest_exit":
-        return playtestmod.exit_playtest(p)
-    if op == "playtest_status":
-        return playtestmod.status(p)
-    return {
-        "error": f"unknown play op '{op}'. known: start | stop | census | lint | where | "
-                 "playtest_enter | playtest_exit | playtest_status"
-    }
-
-
-def _v_feel(p):
-    op = (p.get("op") or "describe").strip().lower()
-    if op == "looking_at":
-        return {"success": True, **deixis.looking_at()}
-    if op == "render_state":
-        r = rendermod.render_state(p.get("target"))
-        return r if "error" in r else {"success": True, **r}
-    if op == "framing":
-        r = rendermod.framing(p.get("target"), float(p.get("fov") or rendermod.EDITOR_FOV_DEG))
-        return r if "error" in r else {"success": True, **r}
-    if op == "visible":
-        r = rendermod.visible(p.get("target"), float(p.get("fov") or rendermod.EDITOR_FOV_DEG))
-        return r if "error" in r else {"success": True, **r}
-    r = relational.feel(p)
-    return r if "error" in r else {"success": True, **r}
+    return {"error": f"unknown play op '{op}'. known: start | stop | census | lint"}
 
 
 _VERBS = {
     "exec": runnermod.exec_script,
     "validate": validatemod.handle,
-    "feel": _v_feel,
-    "scene": scene_ops.handle,
     "play": _v_play,
     "history": history_ops.handle,
     "level": levelmod.handle,
@@ -169,7 +133,7 @@ def handle(verb, params):
             return levelmod.handle(params)
         return {
             "error": "Editor is in PIE (Play) — editor tools are blocked during Play. "
-                     "Call `play op=stop` (or `play op=playtest_exit`) first."
+                     "Call `play op=stop` first."
         }
 
     level_note = _level_guard()

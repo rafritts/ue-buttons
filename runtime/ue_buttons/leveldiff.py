@@ -1,9 +1,8 @@
-"""SPEC-16 — whole-outliner blast-radius diff. Maximally truthful, verb-blind.
+"""Whole-outliner blast-radius diff. Maximally truthful, verb-blind.
 
 Snapshots every loaded actor (+ components in `full` mode) keyed by stable actor GUID,
-diffs before/after states at field resolution, raises the OPPENHEIMER question when
-removals / big ΔZ / broad blast radii appear, and backs the SPEC-15 external-mutation
-interlock.
+diffs before/after states at field resolution, raises the OPPENHEIMER flag when
+removals / big ΔZ / broad blast radii appear, and backs the external-mutation interlock.
 """
 import unreal
 
@@ -12,9 +11,14 @@ FULL = "full"         # complete UPROPERTY walk incl. components (default)
 DEFAULT_MODE = FULL
 
 _TRANSIENT_DENYLIST = frozenset()
-_SKIP_FIELDS = frozenset({"actor_guid", "actor_instance_guid"})
+_SKIP_FIELDS = frozenset({
+    "actor_guid",
+    "actor_instance_guid",
+    "instancing_random_seed",  # mutated by UE on map save for ISM/HISM components
+})
 _MAX_FIELDS_REPORTED = 25
 _EMPTY_GUID = "00000000000000000000000000000000"
+_PROP_CACHE = {}
 
 
 def _key(actor):
@@ -85,6 +89,9 @@ def _canon(v, depth=0):
 
 def _prop_names(obj):
     pc = type(obj)
+    cached = _PROP_CACHE.get(pc)
+    if cached is not None:
+        return cached
     out = []
     for n in dir(pc):
         if n.startswith("_") or n in _SKIP_FIELDS:
@@ -94,6 +101,7 @@ def _prop_names(obj):
                 out.append(n)
         except Exception:
             pass
+    _PROP_CACHE[pc] = out
     return out
 
 
@@ -123,30 +131,57 @@ def _skip_component(comp):
     return False
 
 
+def _is_ism_component(comp):
+    ism_cls = getattr(unreal, "InstancedStaticMeshComponent", None)
+    if ism_cls is not None and isinstance(comp, ism_cls):
+        return True
+    cname = type(comp).__name__
+    return "InstancedStaticMeshComponent" in cname
+
+
 def _actor_state(actor, mode):
     state = {}
     loc = actor.get_actor_location()
     state["location"] = [round(loc.x, 2), round(loc.y, 2), round(loc.z, 2)]
-    try:
-        o, e = actor.get_actor_bounds(False)
-        state["bounds"] = [round(o.x, 1), round(o.y, 1), round(o.z, 1),
-                           round(e.x, 1), round(e.y, 1), round(e.z, 1)]
-    except Exception:
-        pass
     if mode == SPATIAL:
+        try:
+            o, e = actor.get_actor_bounds(False)
+            state["bounds"] = [round(o.x, 1), round(o.y, 1), round(o.z, 1),
+                               round(e.x, 1), round(e.y, 1), round(e.z, 1)]
+        except Exception:
+            pass
         return state
+
     _walk(actor, "", state, _TRANSIENT_DENYLIST)
     try:
         comps = actor.get_components_by_class(unreal.ActorComponent)
     except Exception:
         comps = []
+    has_ism = False
     for c in comps:
         if _skip_component(c):
             continue
+        prefix = "comp:" + c.get_name() + "/"
+        if _is_ism_component(c):
+            has_ism = True
+            try:
+                state[prefix + "instance_count"] = int(c.get_instance_count())
+            except Exception:
+                pass
         try:
-            _walk(c, "comp:" + c.get_name() + "/", state, _TRANSIENT_DENYLIST)
+            _walk(c, prefix, state, _TRANSIENT_DENYLIST)
         except Exception:
             continue
+    # HISM/ISM actor bounds rebuild asynchronously 1 frame after add_instance(), causing
+    # spurious interlock locks in FULL mode; instance_count + transforms cover mutations
+    # synchronously instead. Keep bounds for non-ISM actors.
+    if not has_ism:
+        try:
+            o, e = actor.get_actor_bounds(False)
+            state["bounds"] = [round(o.x, 1), round(o.y, 1), round(o.z, 1),
+                               round(e.x, 1), round(e.y, 1), round(e.z, 1)]
+        except Exception:
+            pass
     return state
 
 
@@ -255,30 +290,3 @@ def diff(before, after, verbose=False):
             "been deleted (only loaded actors enumerate)."
         )
     return delta
-
-
-def render_lines(delta, mode, verbose=False):
-    a, r, c = len(delta["added"]), len(delta["removed"]), len(delta["changed"])
-    head = "  level Δ:    %s  (%s)" % (delta["summary"], mode)
-    if not (a or r or c):
-        return [head]
-    cap = 10 ** 9 if verbose else 8
-    lines = ["── level delta (%s) ─────────────────────" % mode, "  " + delta["summary"]]
-    if delta.get("flag"):
-        lines.append("  ⚠ " + delta["flag"])
-    if delta.get("removed_note"):
-        lines.append("  ⓘ " + delta["removed_note"])
-    for r_ in delta["removed"][:cap]:
-        lines.append("  − %s [%s]" % (r_["label"], r_["cls"]))
-    for a_ in delta["added"][:cap]:
-        lines.append("  + %s [%s]" % (a_["label"], a_["cls"]))
-    fcap = (10 ** 9 if verbose else 4)
-    for c_ in delta["changed"][:cap]:
-        paths = ", ".join(f["path"] for f in c_["fields"][:fcap])
-        more = "" if len(c_["fields"]) <= fcap else " +%d" % (len(c_["fields"]) - fcap)
-        lines.append("  ~ %s [%s]: %s%s" % (c_["label"], c_["cls"], paths, more))
-    dropped = max(0, r - cap) + max(0, a - cap) + max(0, c - cap)
-    if dropped:
-        lines.append("  … +%d more (scene op=diff verbose=true for full list)" % dropped)
-    lines.append("────────────────────────────────────────")
-    return lines

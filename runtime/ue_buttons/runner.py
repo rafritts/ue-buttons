@@ -1,21 +1,20 @@
 """Phased Python/`unreal` execution engine (`exec`) + `ueb` helper namespace.
 
-Mirrors blender-buttons 2.0's `extension/runner.py`, adapted to UE 5.8 conventions
-(cm, +X forward/north, +Y right/east, +Z up, [yaw, pitch, roll] degrees):
+Conventions: centimeters, +X forward/north, +Y right/east, +Z up, [yaw, pitch, roll] degrees.
   • Executes with `__name__ == "__main__"` (+ `__file__` and script dir on `sys.path`).
-  • Enforces the SPEC-15 external-mutation interlock before running (using SPEC-16
-    `leveldiff` with zero extra snapshots) and auto-syncs the clean baseline on commit.
+  • Enforces the external-mutation interlock before mutating and auto-syncs baseline on commit.
   • Wraps execution in ONE editor transaction (`ueb:<id> exec <label>`), brackets with
     whole-outliner `leveldiff` (including OPPENHEIMER flags), and runs scoped `validate`
-    + `render` on ALL mutated non-scaffolding actors (including pre-existing level actors).
-  • Rolls back automatically on exception, `dry_run=True`, or `strict=True`, disclosing
-    any non-transactional survivors honestly.
+    + `render` on mutated non-scaffolding actors.
+  • Rolls back cleanly on exception, `dry_run=True`, or `strict=True`, disclosing any
+    non-transactional survivors honestly.
 """
 import contextlib
 import io
 import math
 import os
 import random
+import re
 import sys
 import time
 import traceback
@@ -24,14 +23,9 @@ import unreal
 
 from . import _state
 from . import _ue
-from . import asset as assetmod
-from . import deixis
 from . import history_ops
 from . import leveldiff
-from . import relational
 from . import render as rendermod
-from . import rules as rulesmod
-from . import scene_ops
 from . import validate as validatemod
 
 _CARDINAL_DIRS = {
@@ -48,6 +42,14 @@ _LIGHT_CLASSES = {
     "spot": "SpotLight",
     "rect": "RectLight",
     "directional": "DirectionalLight",
+}
+
+_LIGHT_UNITS = {
+    "candelas": "CANDELAS",
+    "lumens": "LUMENS",
+    "unitless": "UNITLESS",
+    "ev": "EV",
+    "nits": "NITS",
 }
 
 _STDOUT_LIMIT = 4000
@@ -73,9 +75,7 @@ def _as_actor(actor_or_label):
 
 
 def _modify(actor, *extra_comps):
-    """Record actor + root/extra components into UE's active undo transaction buffer.
-    Without modify(), Python set_actor_location/set_material edits produce an empty
-    transaction that UE drops from the undo stack (desyncing 1:1 history/rollback)."""
+    """Record actor + root/extra components into UE's active undo transaction buffer."""
     if hasattr(actor, "modify"):
         try:
             actor.modify()
@@ -120,7 +120,7 @@ def _resolve_material(query):
         mat = _ue.load_asset(query)
         if mat is not None:
             return mat, query
-    mpath, cands = assetmod._resolve_asset_path(
+    mpath, cands = _ue.resolve_asset_path(
         query, classes=["Material", "MaterialInstanceConstant", "MaterialInterface"]
     )
     if mpath is None:
@@ -134,7 +134,7 @@ def _resolve_material(query):
 
 
 def _create_material_instance(parent, name, textures=None, scalars=None, vectors=None, folder="/Game/UEB_Materials"):
-    """Author a MaterialInstanceConstant with upfront param validation and read-back check."""
+    """Author a MaterialInstanceConstant with upfront param validation."""
     if not parent or not name:
         raise ValueError("material_instance requires parent and name")
     p_mat, p_path = _resolve_material(parent)
@@ -158,7 +158,7 @@ def _create_material_instance(parent, name, textures=None, scalars=None, vectors
 
     resolved_tex = {}
     for k, tq in textures.items():
-        tp, tc = assetmod._resolve_asset_path(tq, classes=["Texture2D", "Texture"])
+        tp, tc = _ue.resolve_asset_path(tq, classes=["Texture2D", "Texture"])
         if tp is None:
             raise ValueError(f"Texture '{tq}' for '{k}' unresolved (candidates: {tc[:6]})")
         tobj = _ue.load_asset(tp)
@@ -251,25 +251,16 @@ def _face_ray_origins(b, d, grid=3, push=0.5, inset=0.85):
     else:
         us = [u_mid + u_half * (-1.0 + 2.0 * i / (n - 1)) for i in range(n)]
         vs = [v_mid + v_half * (-1.0 + 2.0 * i / (n - 1)) for i in range(n)]
-    origins = []
-    for uu in us:
-        for vv in vs:
-            origins.append((
-                d[0] * d_max + u[0] * uu + v[0] * vv,
-                d[1] * d_max + u[1] * uu + v[1] * vv,
-                d[2] * d_max + u[2] * uu + v[2] * vv,
-            ))
-    return origins
+    return [
+        (d[0] * d_max + u[0] * uu + v[0] * vv,
+         d[1] * d_max + u[1] * uu + v[1] * vv,
+         d[2] * d_max + u[2] * uu + v[2] * vv)
+        for uu in us for vv in vs
+    ]
 
 
 def _ensure_mesh_physics_collision(mesh_obj, collision="convex_hull", save=False):
-    """Ensure a StaticMesh has cooked simple/convex collision and does not use ComplexAsSimple.
-
-    Chaos Physics silently disables simulation (or yields 0 shapes / fallback 1 kg mass) on
-    meshes whose `CollisionTraceFlag` is `CTF_USE_COMPLEX_AS_SIMPLE` (the USD import default).
-    Uses `StaticMeshEditorSubsystem.set_collision_complexity` so C++ rebuilds Chaos physics
-    meshes and refreshes component physics states. Returns `(shape_count, modified_bool)`.
-    """
+    """Ensure a StaticMesh has cooked simple/convex collision and does not use ComplexAsSimple."""
     if mesh_obj is None:
         return 0, False
     smes = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
@@ -307,10 +298,19 @@ def _ensure_mesh_physics_collision(mesh_obj, collision="convex_hull", save=False
     return cnt, modified
 
 
+def _bp_dsl_toolset():
+    cls = getattr(unreal, "BlueprintDslToolset", None)
+    if cls is None:
+        raise RuntimeError(
+            "unreal.BlueprintDslToolset is unavailable — enable the BlueprintToolsets plugin in UE."
+        )
+    return unreal.get_default_object(cls)
+
+
 class UEBHelpers:
     """Ergonomic helpers injected as `ueb` into every `exec` call (cm, +X fwd, +Y right, +Z up)."""
 
-    # ── lookup, inspection & deixis ───────────────────────────────────────────
+    # ── lookup, selection & state ─────────────────────────────────────────────
     def actor(self, label):
         return _as_actor(label)
 
@@ -323,6 +323,10 @@ class UEBHelpers:
                 out.append(a)
         return out
 
+    def selection(self):
+        """Currently selected level actors in the UE editor viewport."""
+        return list(_ue.actor_subsystem().get_selected_level_actors())
+
     def tag(self, actor_or_label, *tags):
         a = _as_actor(actor_or_label)
         return _ensure_tags(a, tags)
@@ -333,19 +337,15 @@ class UEBHelpers:
         _modify(a, *extra_comps)
         return a
 
-    def inspect(self, actor_or_label):
-        a = _as_actor(actor_or_label)
-        return scene_ops.inspect_actor(a.get_actor_label())
-
-    def selection(self):
-        return deixis.selection()
-
-    def looking_at(self):
-        return deixis.looking_at()
+    def assets(self, query="", kind="any", root="/Game"):
+        return _ue.find_assets(query=query, kind=kind, root=root)
 
     # ── bounds, traces & placement ────────────────────────────────────────────
     def bounds(self, actor_or_label):
         return _ue.bounds(_as_actor(actor_or_label))
+
+    def solid_bounds(self, actor_or_label):
+        return _ue.solid_bounds(_as_actor(actor_or_label))
 
     def trace(self, start, end, ignore=None):
         return _ue.trace_hit(start, end, ignore=ignore)
@@ -436,22 +436,9 @@ class UEBHelpers:
             "shifted_cm": round(shift, 3),
         }
 
-    def attach_socket(self, child, parent, socket_name, snap=True):
-        c = _as_actor(child)
-        p = _as_actor(parent)
-        rule = unreal.AttachmentRule.SNAP_TO_TARGET if snap else unreal.AttachmentRule.KEEP_WORLD
-        _modify(c)
-        c.attach_to_actor(p, unreal.Name(str(socket_name)), rule, rule, unreal.AttachmentRule.KEEP_WORLD, False)
-        return {
-            "child": c.get_actor_label(),
-            "parent": p.get_actor_label(),
-            "socket": str(socket_name),
-            "snapped": bool(snap),
-        }
-
-    # ── spawning, lighting, decals & materials ────────────────────────────────
+    # ── spawning, lighting, materials, physics & USD ──────────────────────────
     def spawn_asset(self, asset_query, label, location=(0.0, 0.0, 0.0), yaw=0.0, ground=False, tags=None):
-        path, cands = assetmod._resolve_asset_path(asset_query)
+        path, cands = _ue.resolve_asset_path(asset_query)
         if path is None:
             if not cands:
                 raise ValueError(f"No asset matches '{asset_query}'")
@@ -469,12 +456,16 @@ class UEBHelpers:
             self.rest_on(a, target=None, z=None)
         return a
 
-    def spawn_light(self, kind, label, location, intensity=1000.0, color=(1.0, 1.0, 1.0),
-                    rotation=(0.0, 0.0, 0.0), attenuation_radius=None, temperature=None, tags=None):
+    def spawn_light(self, kind, label, location, intensity=None, units="candelas",
+                    color=(1.0, 1.0, 1.0), rotation=(0.0, 0.0, 0.0),
+                    attenuation_radius=None, temperature=None, tags=None):
+        """Spawn a light with UE 5.9-safe defaults (40 cd indoor local / 6 lux directional)."""
         k = str(kind).strip().lower()
         cls_name = _LIGHT_CLASSES.get(k)
         if cls_name is None:
             raise ValueError(f"Unknown light kind {kind!r}; known: {sorted(_LIGHT_CLASSES)}")
+        if intensity is None:
+            intensity = 6.0 if k == "directional" else 40.0
         cls = getattr(unreal, cls_name)
         a = _ue.actor_subsystem().spawn_actor_from_class(
             cls, unreal.Vector(float(location[0]), float(location[1]), float(location[2]))
@@ -489,6 +480,13 @@ class UEBHelpers:
         if lc is None:
             lc = a.get_component_by_class(unreal.LightComponent)
         if lc is not None:
+            if k != "directional" and units is not None and hasattr(lc, "set_intensity_units"):
+                ukey = _LIGHT_UNITS.get(str(units).strip().lower())
+                if ukey is None:
+                    raise ValueError(f"Unknown light units {units!r}; known: {sorted(_LIGHT_UNITS)}")
+                lu_enum = getattr(getattr(unreal, "LightUnits", None), ukey, None)
+                if lu_enum is not None:
+                    lc.set_intensity_units(lu_enum)
             lc.set_intensity(float(intensity))
             lin = unreal.LinearColor(float(color[0]), float(color[1]), float(color[2]), 1.0)
             if hasattr(lc, "set_light_color"):
@@ -508,30 +506,6 @@ class UEBHelpers:
                     lc.set_editor_property("temperature", float(temperature))
         return a
 
-    def spawn_decal(self, material_query, label, location, size=(200.0, 200.0, 100.0),
-                    rotation=(0.0, -90.0, 0.0), sort_order=0, tags=None):
-        mat, _mpath = _resolve_material(material_query)
-        a = _ue.actor_subsystem().spawn_actor_from_class(
-            unreal.DecalActor,
-            unreal.Vector(float(location[0]), float(location[1]), float(location[2])),
-        )
-        a.set_actor_label(label)
-        a.set_actor_rotation(
-            unreal.Rotator(yaw=float(rotation[0]), pitch=float(rotation[1]), roll=float(rotation[2])),
-            False,
-        )
-        _ensure_tags(a, tags)
-        dc = a.get_component_by_class(unreal.DecalComponent)
-        if dc is None:
-            dc = a.get_editor_property("decal")
-        if dc is not None:
-            dc.set_decal_material(mat)
-            dc.set_editor_property(
-                "decal_size", unreal.Vector(float(size[0]), float(size[1]), float(size[2]))
-            )
-            dc.set_editor_property("sort_order", int(sort_order))
-        return a
-
     def material_instance(self, parent, name, textures=None, scalars=None, vectors=None, folder="/Game/UEB_Materials"):
         return _create_material_instance(parent, name, textures=textures, scalars=scalars, vectors=vectors, folder=folder)
 
@@ -548,13 +522,7 @@ class UEBHelpers:
     def set_physics(self, actor_or_label, simulate=True, mass_kg=None,
                     linear_damping=None, angular_damping=None,
                     profile="PhysicsActor", ccd=None, enable_gravity=True, save_mesh=True):
-        """Enable/configure rigid-body Chaos physics on an actor's mesh component.
-
-        When `simulate=True`, ensures the underlying StaticMesh has simple/convex collision
-        and uses `CTF_USE_DEFAULT` (not `CTF_USE_COMPLEX_AS_SIMPLE`, which blocks simulation),
-        switches component mobility to `MOVABLE`, applies collision profile, mass override,
-        damping, and optional CCD, and records `_modify()` for 1:1 undo.
-        """
+        """Enable/configure Chaos rigid-body physics and cook simple/convex collision if needed."""
         a = _as_actor(actor_or_label)
         comp = a.get_component_by_class(unreal.StaticMeshComponent)
         if comp is None:
@@ -595,14 +563,9 @@ class UEBHelpers:
                    collision="convex_hull", collapse_kinds=255, merge_multipart=True, replace=False):
         """Import a .usd/.usda/.usdc file as reusable StaticMesh + Material + Texture assets.
 
-        Accepts Windows paths or WSL `/mnt/<drive>/...` paths (auto-translated). Idempotent
-        when `replace=False`: reuses an existing merged `SM_<name>` or primary StaticMesh.
-        When `merge_multipart=True` and a USD splits into >1 meshes (e.g. articulated SimReady
-        props like forklifts, cabinets, workbenches), automatically merges all parts at their
-        authored USD transforms into one reusable `SM_<name>` StaticMesh with all PBR materials
-        preserved and convex-decomposition collision generated.
+        Auto-translates WSL `/mnt/<drive>/...` paths, merges articulated multi-part USDs into
+        one `SM_<name>` with PBR slots preserved, and cooks simple/convex physics collision.
         """
-        import re
         raw = str(usd_path).strip()
         m = re.match(r"^/mnt/([a-zA-Z])/(.*)$", raw)
         win_path = f"{m.group(1).upper()}:/{m.group(2)}" if m else raw
@@ -621,16 +584,14 @@ class UEBHelpers:
 
         def _mesh_info(ap, obj):
             bb = obj.get_bounding_box()
-            sz = [round(bb.max.x - bb.min.x, 1),
-                  round(bb.max.y - bb.min.y, 1),
-                  round(bb.max.z - bb.min.z, 1)]
-            mn = [round(bb.min.x, 1), round(bb.min.y, 1), round(bb.min.z, 1)]
             return {
                 "path": ap.split(".")[0],
                 "name": obj.get_name(),
                 "tris": int(obj.get_num_triangles(0)),
-                "size_cm": sz,
-                "min_cm": mn,
+                "size_cm": [round(bb.max.x - bb.min.x, 1),
+                            round(bb.max.y - bb.min.y, 1),
+                            round(bb.max.z - bb.min.z, 1)],
+                "min_cm": [round(bb.min.x, 1), round(bb.min.y, 1), round(bb.min.z, 1)],
                 "materials": len(obj.static_materials),
             }
 
@@ -694,7 +655,6 @@ class UEBHelpers:
             unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
             return task
 
-        # Step 1: import assets if not already present (or replacing)
         meshes = _scan_meshes(dest) if (not replace and unreal.EditorAssetLibrary.does_directory_exist(dest)) else []
         if not meshes or replace:
             _run_task(import_actors=False, do_replace=replace, do_save=True)
@@ -702,7 +662,6 @@ class UEBHelpers:
         if not meshes:
             raise RuntimeError(f"USD import produced no StaticMeshes under {dest} from {win_path}")
 
-        # Step 2: single-mesh USD — ensure collision & save
         if len(meshes) == 1 or not merge_multipart:
             obj0 = _ue.load_asset(meshes[0]["path"])
             meshes[0]["collision_shapes"] = _ensure_collision(obj0)
@@ -710,11 +669,9 @@ class UEBHelpers:
             return {"reused": False, "merged": False, "destination": dest,
                     "meshes": meshes, "primary": meshes[0]["path"]}
 
-        # Step 3: multi-part USD — spawn authored hierarchy, bake into single SM_<name>, clean up
         eas = _ue.actor_subsystem()
         before_paths = {a.get_path_name() for a in eas.get_all_level_actors()}
-        spawned = []
-        temp_smas = []
+        spawned, temp_smas = [], []
         try:
             _run_task(import_actors=True, do_replace=False, do_save=False)
             spawned = [a for a in eas.get_all_level_actors() if a.get_path_name() not in before_paths]
@@ -774,7 +731,7 @@ class UEBHelpers:
             "primary": info["path"],
         }
 
-    # ── Blueprint DSL & compile helpers (UE 5.8 EditorToolset) ────────────────
+    # ── Blueprint compile & Graph DSL helpers (UE 5.9 BlueprintDslToolset) ────
     def compile_bp(self, bp_path):
         bp = _ue.load_asset(bp_path)
         if bp is None:
@@ -783,40 +740,38 @@ class UEBHelpers:
         status = str(bp.get_editor_property("status")).split(".")[-1]
         return {"blueprint": bp_path, "status": status, "ok": "ERROR" not in status.upper()}
 
-    def read_bp_dsl(self, bp_path, graph_name="EventGraph"):
-        from editor_toolset.toolsets.blueprint import BlueprintTools
-        bp = _ue.load_asset(bp_path)
-        if bp is None:
-            raise ValueError(f"Blueprint '{bp_path}' not found")
-        return BlueprintTools.read_graph_dsl(bp, graph_name)
+    def read_bp_dsl(self, bp_path, graph="EventGraph", include_positions=False):
+        res = _bp_dsl_toolset().call_method("Read", (str(bp_path), str(graph), bool(include_positions)))
+        return {
+            "dsl": str(res.get_editor_property("dsl")),
+            "revision": str(res.get_editor_property("revision")),
+        }
 
-    def write_bp_dsl(self, bp_path, dsl, graph_name="EventGraph"):
-        from editor_toolset.toolsets.blueprint import BlueprintTools
-        bp = _ue.load_asset(bp_path)
-        if bp is None:
-            raise ValueError(f"Blueprint '{bp_path}' not found")
-        return BlueprintTools.write_graph_dsl(bp, graph_name, dsl)
+    def write_bp_dsl(self, bp_path, dsl, graph="EventGraph"):
+        res = _bp_dsl_toolset().call_method("Write", (str(bp_path), str(dsl), str(graph)))
+        return {
+            "revision": str(res.get_editor_property("revision")),
+            "warnings": [str(w) for w in (res.get_editor_property("warnings") or [])],
+            "dsl": str(res.get_editor_property("dsl")),
+        }
 
-    # ── senses & verification ─────────────────────────────────────────────────
-    def feel(self, op, **kwargs):
-        if op == "looking_at":
-            return deixis.looking_at()
-        if op == "render_state":
-            return rendermod.render_state(kwargs.get("target"))
-        if op == "framing":
-            return rendermod.framing(kwargs.get("target"), kwargs.get("fov", rendermod.EDITOR_FOV_DEG))
-        if op == "visible":
-            return rendermod.visible(kwargs.get("target"), kwargs.get("fov", rendermod.EDITOR_FOV_DEG))
-        return relational.feel({"op": op, **kwargs})
+    def edit_bp_dsl(self, bp_path, edits, revision, graph="EventGraph"):
+        res = _bp_dsl_toolset().call_method("Edit", (str(bp_path), list(edits), str(revision), str(graph)))
+        return {
+            "revision": str(res.get_editor_property("revision")),
+            "warnings": [str(w) for w in (res.get_editor_property("warnings") or [])],
+            "dsl": str(res.get_editor_property("dsl")),
+        }
 
+    def find_bp_nodes(self, bp_path, query):
+        return str(_bp_dsl_toolset().call_method("FindNodeReferences", (str(bp_path), str(query))))
+
+    # ── verification ──────────────────────────────────────────────────────────
     def validate(self, targets=None, verbose=False):
         return validatemod.run_validate(targets, scene_wide=not targets, verbose=verbose)
 
     def expect(self, a, b, reason, check="penetration", max_depth=None):
         return validatemod.add_intent(a, b, reason, check=check, max_depth=max_depth)
-
-    def assets(self, query, kind="any"):
-        return assetmod.handle({"op": "find", "query": query, "kind": kind})
 
 
 def _auto_tag_new_actors(before_keys):
@@ -832,9 +787,7 @@ def _auto_tag_new_actors(before_keys):
 
 
 def _rollback(before_keys, mode, delta=None):
-    """Undo the single exec transaction iff the script actually mutated the level.
-    Calling TRANSACTION UNDO after an empty/read-only transaction would pop the
-    PREVIOUS commit off UE's undo stack!"""
+    """Undo the single exec transaction iff the script actually mutated the level."""
     if delta is not None and not (delta["added"] or delta["removed"] or delta["changed"]):
         return True, []
     _ue.undo(1)
@@ -844,9 +797,7 @@ def _rollback(before_keys, mode, delta=None):
 
 
 def _collect_mutated_actors(delta):
-    """Sorted labels of all added + changed non-scaffolding, non-substrate actors."""
-    names = []
-    seen = set()
+    names, seen = [], set()
     candidates = [e["label"] for e in delta["added"]] + [e["label"] for e in delta["changed"]]
     for label in candidates:
         if label in seen:
@@ -895,7 +846,6 @@ def exec_script(params):
     before_snap = leveldiff.snapshot(mode)
     before_keys = set(before_snap.keys())
 
-    # External-mutation interlock (zero extra snapshots: reuses before_snap!).
     if not dry_run:
         locked, _info = history_ops.detect_external_mutation(before_snap, mode)
         if locked:
@@ -954,7 +904,6 @@ def exec_script(params):
     after_snap = leveldiff.snapshot(mode)
     delta = leveldiff.diff(before_snap, after_snap, verbose=verbose)
 
-    # Exception rollback path
     if err_msg is not None:
         rb_ok, survivors = _rollback(before_keys, mode, delta=delta)
         out = {
@@ -988,7 +937,6 @@ def exec_script(params):
         except Exception as re_err:
             rline = f"render: error ({re_err})"
 
-    # Dry-run rollback path
     if dry_run:
         rb_ok, survivors = _rollback(before_keys, mode, delta=delta)
         out = {
@@ -1014,7 +962,6 @@ def exec_script(params):
             out["rollback_survivors"] = survivors
         return out
 
-    # Strict validation rollback path
     if strict and isinstance(vres, dict) and vres.get("passed") is False:
         rb_ok, survivors = _rollback(before_keys, mode, delta=delta)
         out = {
@@ -1037,10 +984,8 @@ def exec_script(params):
             )
         return out
 
-    # Commit path: log 1:1 with undo only when the world changed; auto-sync baseline
     any_change = bool(delta["added"] or delta["removed"] or delta["changed"])
     logged_id = None
-    census_warnings = []
     if any_change:
         logged_id = _state.log_op(
             op_id, "exec", f"{label} ({delta['summary']})", f"ueb:{op_id} exec {label}"
@@ -1049,12 +994,7 @@ def exec_script(params):
             after_snap, mode=mode,
             ref={"op": logged_id, "label": label, "level": _ue.level_name()},
         )
-        try:
-            census_warnings = rulesmod.census_lines()
-        except Exception:
-            census_warnings = []
     elif _state.clean_snapshot is None:
-        # First read-only exec establishes the initial clean baseline so future human edits are tracked.
         history_ops.set_clean_baseline(
             after_snap, mode=mode,
             ref={"op": None, "label": "initial baseline", "level": _ue.level_name()},
@@ -1076,7 +1016,6 @@ def exec_script(params):
         "stdout": stdout_text,
         "validate": vres,
         "render": rline,
-        "census_warnings": census_warnings,
         "level_delta": delta,
     }
     if auto_tagged:

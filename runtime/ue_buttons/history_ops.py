@@ -63,8 +63,8 @@ def lock_error(tool):
             f"'{tool}' was aborted because the level changed in the editor since "
             f"[{info.get('since_op')}] ({info.get('since_label')}):\n"
             f"{body}\n"
-            "Inspect with `history op=changes` (or `scene op=tree` / `scene op=selection`), "
-            "then call `history op=acknowledge` to accept the editor state and resume."
+            "Inspect with `history op=changes`, then call `history op=acknowledge` "
+            "to accept the editor state and resume."
         ),
         "world_locked": True,
         "mutated": info,

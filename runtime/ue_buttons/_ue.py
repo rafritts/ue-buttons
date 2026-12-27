@@ -49,6 +49,20 @@ def editor_world():
     return unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
 
 
+def game_world():
+    """Active PIE game world, or None when not in Play."""
+    try:
+        gw = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_game_world()
+        if gw is not None:
+            return gw
+    except Exception:
+        pass
+    try:
+        return unreal.EditorLevelLibrary.get_game_world()
+    except Exception:
+        return None
+
+
 def all_actors():
     return actor_subsystem().get_all_level_actors()
 
@@ -71,16 +85,6 @@ def is_substrate(actor):
 def level_actors():
     """All non-scaffolding actors in the current level (works on any UE project/template)."""
     return [a for a in all_actors() if not is_scaffold(a)]
-
-
-def ueb_actors():
-    """Actors tagged `ueb` (spawned or explicitly tagged by ue-buttons)."""
-    return [a for a in all_actors() if UEB_TAG in [str(t) for t in getattr(a, "tags", [])]]
-
-
-def substrate_labels():
-    """Labels of substrate containers excluded from actor-vs-actor overlap/ground validation."""
-    return {a.get_actor_label() for a in all_actors() if is_substrate(a)}
 
 
 def find_by_label(label):
@@ -108,8 +112,8 @@ def solid_bounds(actor):
 
     For Blueprint actors that combine mesh geometry with oversized proximity trigger
     BoxComponents or BillboardComponents (e.g. BP_DoorFrame), computes the tight union AABB
-    of StaticMeshComponents / DynamicMeshComponents via SystemLibrary.get_component_bounds.
-    Falls back to `bounds(actor)` for pure StaticMeshActors, lights, PlayerStart, etc.
+    of StaticMeshComponents / DynamicMeshComponents / SkeletalMeshComponents via
+    SystemLibrary.get_component_bounds. Falls back to `bounds(actor)` otherwise.
     """
     if isinstance(actor, unreal.StaticMeshActor):
         return bounds(actor)
@@ -181,6 +185,82 @@ def load_asset(path):
     return m
 
 
+# ── lightweight Asset Registry lookup (replaces legacy 671-line asset.py) ─────
+
+def _asset_class_name(ad):
+    try:
+        return str(ad.get_class_path().asset_name)
+    except Exception:
+        return str(ad.get_editor_property("asset_class_path").asset_name)
+
+
+def _registry_assets(root="/Game", class_names=None):
+    ar = unreal.AssetRegistryHelpers.get_asset_registry()
+    flt = unreal.ARFilter(
+        package_paths=[unreal.Name(root)],
+        recursive_paths=True,
+        class_names=list(class_names or []),
+    )
+    return ar.get_assets(flt)
+
+
+def resolve_asset_path(query, classes=None):
+    """Resolve a full asset path or /Game short name/substring to `(path, candidates)`."""
+    if not query:
+        return None, []
+    q = str(query).strip()
+    if q.startswith("/"):
+        return q, []
+    exact, fuzzy = [], []
+    ql = q.lower()
+    for ad in _registry_assets("/Game", classes or ["StaticMesh", "Blueprint"]):
+        n = str(ad.get_editor_property("asset_name"))
+        pkg = str(ad.get_editor_property("package_name"))
+        if n == q:
+            exact.append(pkg)
+        elif ql in n.lower():
+            fuzzy.append(pkg)
+    if len(exact) == 1:
+        return exact[0], []
+    if len(exact) > 1:
+        return None, sorted(exact)
+    if len(fuzzy) == 1:
+        return fuzzy[0], []
+    return None, sorted(fuzzy)
+
+
+def find_assets(query="", kind="any", root="/Game"):
+    """Search Content Browser assets under `root` by substring and kind."""
+    ql = (query or "").strip().lower()
+    k = (kind or "any").strip().lower()
+    class_map = {
+        "mesh": ["StaticMesh"],
+        "blueprint": ["Blueprint"],
+        "skeletal": ["SkeletalMesh"],
+        "material": ["Material", "MaterialInstanceConstant"],
+        "texture": ["Texture2D"],
+        "any": [],
+    }
+    class_names = class_map.get(k, [])
+    hits = []
+    for ad in _registry_assets(root, class_names):
+        n = str(ad.get_editor_property("asset_name"))
+        if not ql or ql in n.lower():
+            hits.append({
+                "name": n,
+                "path": str(ad.get_editor_property("package_name")),
+                "class": _asset_class_name(ad),
+            })
+    hits.sort(key=lambda h: h["name"])
+    return {
+        "query": query,
+        "kind": k,
+        "count": len(hits),
+        "matches": hits[:200],
+        "truncated": len(hits) > 200,
+    }
+
+
 def spawn_static_mesh(mesh_path, location):
     mesh = load_asset(mesh_path)
     if not isinstance(mesh, unreal.StaticMesh):
@@ -239,32 +319,19 @@ def _trace_with_actor(start, end, ignore=None):
 
 
 def trace_hit(start, end, ignore=None):
-    """Physics-aware world ray trace start→end ([x,y,z] cm), returning unreal.Vector or None."""
-    try:
-        from editor_toolset.toolsets.scene import SceneTools
-        return SceneTools._trace_world(
-            editor_world(),
-            unreal.Vector(float(start[0]), float(start[1]), float(start[2])),
-            unreal.Vector(float(end[0]), float(end[1]), float(end[2])),
-            _ignore_list(ignore),
-        )
-    except Exception:
-        loc, _ = _trace_with_actor(start, end, ignore=ignore)
-        return loc
+    """Visibility-channel world ray trace start→end ([x,y,z] cm), returning unreal.Vector or None."""
+    loc, _ = _trace_with_actor(start, end, ignore=ignore)
+    return loc
 
 
 def trace_ground(x, y, ignore=None, top=200000.0, bottom=-200000.0):
     """World z directly under (x, y) from `top` down to `bottom`, or None."""
     loc, _ = _trace_with_actor((x, y, top), (x, y, bottom), ignore=ignore)
-    if loc is not None:
-        return float(loc.z)
-    # Fallback to EditorToolset SceneTools trace (hits WP landscape proxies cleanly).
-    hit = trace_hit((x, y, top), (x, y, bottom), ignore=ignore)
-    return float(hit.z) if hit is not None else None
+    return float(loc.z) if loc is not None else None
 
 
 def undo(n=1):
-    """Issue N editor transactions via console `TRANSACTION UNDO` (verified UE 5.8 path)."""
+    """Issue N editor transactions via console `TRANSACTION UNDO`."""
     world = editor_world()
     for _ in range(max(0, int(n))):
         unreal.SystemLibrary.execute_console_command(world, "TRANSACTION UNDO")

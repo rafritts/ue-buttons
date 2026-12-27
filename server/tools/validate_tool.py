@@ -1,4 +1,4 @@
-"""validate — forced spatial correctness floor, UE multi-layer lint, and bidirectional expect tripwires."""
+"""validate — forced spatial correctness floor, quality lint, and bidirectional expect tripwires."""
 from typing import Literal
 
 from server._core import call_ue, mcp
@@ -14,7 +14,7 @@ def _fmt_lint(res: dict) -> str:
     cov = lt.get("coverage") or {}
     lines = [
         f"lint ({lt.get('scope', 'all')}): {lt.get('summary', '?')}  "
-        f"[subjects={cov.get('subjects', '?')}, assets={cov.get('engine_assets', '?')}, {cov.get('seconds', '?')}s]"
+        f"[checked={cov.get('checked', '?')}, {cov.get('seconds', '?')}s]"
     ]
     for f in lt.get("findings") or []:
         lines.append(f"  [{f.get('n', '?')} {f.get('severity', '?')} · {f.get('source', '?')}] {f.get('message', '')}")
@@ -34,7 +34,6 @@ def validate_tool(
     op: Literal["run", "lint", "expect", "forget", "intended"] = "run",
     targets: tag(str, "[run] comma-separated actor labels, globs (`SR_*`), or `tag:<name>` (empty = all non-scaffolding actors).") = "",
     scope: tag(str, "[lint] 'all' | 'selection' | actor label / glob (`SR_*`) / `tag:<name>`.") = "all",
-    seconds: tag(float, "[lint] wall-clock budget in seconds.") = 20.0,
     a: tag(str, "[expect/forget] actor label or actor tag.") = "",
     b: tag(str, "[expect/forget] counterpart actor label/tag (or 'ground' for check=ground).") = "",
     check: tag(Literal["penetration", "ground"], "[expect/forget] declarable check (z_fight is intent-free).") = "penetration",
@@ -43,9 +42,9 @@ def validate_tool(
     verbose: tag(bool, "[run] list every finding without truncation.") = False,
 ) -> str:
     """
-    Forced spatial correctness floor + UE quality/lint gate + persistent `expect` tripwires.
+    Forced spatial correctness floor + lightweight quality lint + persistent `expect` tripwires.
       run      — spatial floor (`ground`, `penetration`, intent-free `z_fight`) across level actors or `targets`.
-      lint     — multi-layer sweep: spatial floor + render/default materials + SPEC-07 rules + Blueprint compile scan + engine validators.
+      lint     — spatial floor + render/material health + static Blueprint compile scan.
       expect   — declare an intentional `penetration` or `ground` relationship with a required reason.
       forget   — revoke a declared intent.
       intended — list live declared intents.
@@ -65,8 +64,7 @@ def validate_tool(
         lines.extend(fmt_notes(res))
         return "\n".join(lines)
     if o == "lint":
-        timeout = max(60, int((seconds or 20) + 45))
-        res = call_ue("validate", {"op": "lint", "scope": scope, "seconds": seconds}, timeout=timeout)
+        res = call_ue("validate", {"op": "lint", "scope": scope}, timeout=90)
         return _fmt_lint(res)
     if o == "expect":
         p = {"op": "expect", "a": a, "b": b, "check": check, "reason": reason}

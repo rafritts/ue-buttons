@@ -1,4 +1,4 @@
-"""ue_buttons 2.0 runtime — in-editor Python side of the MCP bridge.
+"""ue_buttons runtime — in-editor Python side of the 5-tool MCP bridge.
 
 Deployed to `<project>/Content/Python/ue_buttons/` via `scripts/sync-runtime.sh`.
 The MCP server executes a snippet over Remote Control calling `ue_buttons.dispatch(tool, params)`
@@ -15,23 +15,16 @@ from . import _state          # NEVER reloaded — holds history, interlock base
 from . import _ue
 from . import leveldiff
 from . import history_ops
-from . import rules
-from . import asset
 from . import render
-from . import relational
-from . import deixis
 from . import lint
-from . import playtest
 from . import validate
-from . import scene_ops
 from . import level
 from . import runner
 from . import router
 
 # Dependencies before dependents; _state is excluded by design.
 _RELOADABLE = [
-    _ue, leveldiff, history_ops, rules, asset, render, relational,
-    deixis, lint, playtest, validate, scene_ops, level, runner, router,
+    _ue, leveldiff, history_ops, render, lint, validate, level, runner, router,
 ]
 
 SENTINEL = "UEB>>>"

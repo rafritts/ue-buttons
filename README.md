@@ -1,23 +1,21 @@
 # ue-buttons
 
-A focused **7-tool** MCP server and Unreal Engine 5.8 in-editor Python runtime built around **phased Python/`unreal` authoring (`exec`)**, backed by whole-outliner SPEC-16 blast-radius diffing, transactional undo/rollback, forced spatial/render/Blueprint correctness gates (`validate`), tactile calipers (`feel`), live selection + 9-point flush snapping (`scene`), PIE runtime truth (`play`), and an external-mutation interlock (`history`).
+A lean **5-tool** MCP server and Unreal Engine 5.8/5.9 in-editor Python runtime built around **guarded Python/`unreal` execution (`exec`)**, backed by transactional undo/rollback, whole-outliner blast-radius diffing, an external-mutation interlock (`history`), spatial & render correctness gates (`validate`), PIE runtime verification (`play`), and dirty-guarded level management (`level`).
 
-## 7 MCP Tools
+## 5 MCP Tools
 
 | Tool | Purpose |
 |---|---|
-| `exec` | Phased Python/`unreal` runner (`__name__ == "__main__"`, `ueb.*` helpers, stdout capture, SPEC-16 whole-outliner diff + OPPENHEIMER flags, single editor transaction, rollback on error / `dry_run` / `strict` with honest `rollback_survivors`, scoped `validate` + `render`, auto external-mutation baseline sync). |
-| `validate` | Spatial correctness floor (`ground`, `penetration`, intent-free `z_fight` over all non-scaffolding level actors), persistent bidirectional `expect`/`forget`/`intended` tripwires, and multi-layer `lint` (render gating + default/empty materials + SPEC-07 WPO/per-instance rules + static Blueprint compile scan + `EditorValidatorSubsystem`). |
-| `feel` | Exact spatial calipers (`describe`, BVH-refined `distance`, `gap`, `aligned`, 8-bearing `clearance`) + numeric `render_state`, `framing`, `visible`, and viewport crosshair `looking_at`. |
-| `scene` | Outliner `tree`, lock-exempt live editor `selection` (with 6-way cardinal surface gaps), deep actor `inspect` dossier, 9-point raycast flush `snap`, Content Browser `assets` / `asset_info` / `packs`, and manual SPEC-16 `snapshot` / `diff`. |
-| `play` | PIE control (`start`/`stop`), two-call editor-vs-PIE `census`, runtime `lint` (static BP pre-scan + log tail + frame-time budget), mid-Play `where`, and debug drop-in `playtest_enter`/`playtest_exit`/`playtest_status`. |
-| `history` | `list`, 1:1 `undo` / `undo_to`, external human-edit `changes`, and `acknowledge` (clears SPEC-15 external-mutation lock). |
-| `level` | Bridge/project `status`, dirty-guarded `save` / `open` / `new`, and World Partition `streaming` residency. |
+| `exec` | Guarded Python/`unreal` runner (`__name__ == "__main__"`, tight `ueb.*` helpers incl. UE 5.9 `BlueprintDslToolset`, USD import/merge, Chaos physics cooking, stdout capture, whole-outliner diff + OPPENHEIMER flags, single editor transaction, rollback on error / `dry_run` / `strict` with honest `rollback_survivors`, scoped `validate` + `render`, auto external-mutation baseline sync). |
+| `validate` | Spatial correctness floor (`ground`, `solid_bounds` `penetration`, intent-free `z_fight` with globs & `tag:` selectors), persistent bidirectional `expect`/`forget`/`intended` tripwires, and lightweight `lint` (spatial floor + render/material health + static Blueprint compile scan). |
+| `play` | PIE control (`start`/`stop`), two-call editor-vs-PIE `census`, and two-call runtime `lint` (`logs`, `budget` with unfocused bg-throttle detection, `physics` Chaos settle/mass/fall-through audit, and pre-PIE Blueprint compile guard). |
+| `history` | `list`, 1:1 `undo` / `undo_to`, external human-edit `changes`, and `acknowledge` (clears external-mutation lock). |
+| `level` | Bridge/project/runtime-sync `status` (with deterministic runtime SHA-256 check) and dirty-guarded `save` / `open` / `new`. |
 
 ## Quick Start
 
-1. **Enable Remote Control + Python in your UE 5.8 project:**
-   - Enable `PythonScriptPlugin` and `RemoteControl` in `<Project>.uproject`.
+1. **Enable Remote Control + Python in your UE 5.8/5.9 project:**
+   - Enable `PythonScriptPlugin` and `RemoteControl` in `<Project>.uproject` (and `BlueprintToolsets` for Graph DSL helpers).
    - Add to `Config/DefaultRemoteControl.ini` (restart editor after editing, or toggle in Project Settings → Remote Control → Security):
      ```ini
      [/Script/RemoteControlCommon.RemoteControlSettings]
@@ -41,4 +39,4 @@ A focused **7-tool** MCP server and Unreal Engine 5.8 in-editor Python runtime b
    .venv/bin/python tests/test_mcp_wire.py
    ```
 
-See [GUIDANCE_FOR_LLMS.md](GUIDANCE_FOR_LLMS.md) for the phased authoring loop and UE 5.8 gotchas, and [project-vision.md](project-vision.md) for the design philosophy.
+See [GUIDANCE_FOR_LLMS.md](GUIDANCE_FOR_LLMS.md) for the phased authoring loop and UE 5.8/5.9 gotchas, and [project-vision.md](project-vision.md) for the design philosophy.
