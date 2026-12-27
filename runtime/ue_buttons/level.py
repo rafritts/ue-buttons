@@ -1,5 +1,8 @@
 """Level lifecycle (`status`, `save`, `open`, `new`, `streaming`) — dirty-guarded,
 project-agnostic, and free of legacy v1 shadow registries."""
+import hashlib
+import os
+
 import unreal
 
 from . import _state
@@ -63,6 +66,23 @@ def _restamp(clear_log):
     return f"cleared {n_ops} logged op(s) and {n_int} declared intent(s) from previous level"
 
 
+def _runtime_hash():
+    """Deterministic SHA-256[:12] over deployed ue_buttons/*.py to detect stale runtime sync."""
+    pkg_dir = os.path.dirname(os.path.abspath(__file__))
+    h = hashlib.sha256()
+    try:
+        for name in sorted(os.listdir(pkg_dir)):
+            if not name.endswith(".py"):
+                continue
+            h.update(name.encode("utf-8") + b"\0")
+            with open(os.path.join(pkg_dir, name), "rb") as f:
+                h.update(f.read().replace(b"\r\n", b"\n"))
+            h.update(b"\0")
+        return h.hexdigest()[:12]
+    except OSError:
+        return None
+
+
 def _status():
     in_pie = False
     try:
@@ -93,6 +113,7 @@ def _status():
         "history_depth": len(_state.history),
         "intents": len(_state.intents),
         "world_locked": bool(_state.world_locked),
+        "runtime_hash": _runtime_hash(),
     }
 
 

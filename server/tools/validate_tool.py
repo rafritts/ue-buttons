@@ -32,8 +32,8 @@ def _fmt_lint(res: dict) -> str:
 @mcp.tool(name="validate")
 def validate_tool(
     op: Literal["run", "lint", "expect", "forget", "intended"] = "run",
-    targets: tag(str, "[run] comma-separated actor labels (empty = all non-scaffolding level actors).") = "",
-    scope: tag(str, "[lint] 'all' | 'selection' | <actor label>.") = "all",
+    targets: tag(str, "[run] comma-separated actor labels, globs (`SR_*`), or `tag:<name>` (empty = all non-scaffolding actors).") = "",
+    scope: tag(str, "[lint] 'all' | 'selection' | actor label / glob (`SR_*`) / `tag:<name>`.") = "all",
     seconds: tag(float, "[lint] wall-clock budget in seconds.") = 20.0,
     a: tag(str, "[expect/forget] actor label or actor tag.") = "",
     b: tag(str, "[expect/forget] counterpart actor label/tag (or 'ground' for check=ground).") = "",

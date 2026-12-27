@@ -18,6 +18,7 @@ Three spatial floor checks:
   • Blueprint static compile-error scan (BS_ERROR)
   • Engine `EditorValidatorSubsystem`
 """
+import fnmatch
 import time
 
 import unreal
@@ -514,6 +515,48 @@ def _render_line(zfight, ground, pen, verbose=False, excluded=0):
     return "validate: " + " | ".join(segs) + excl
 
 
+def _expand_selectors(tokens):
+    """Expand actor selectors: exact labels, glob patterns (`SR_*`, `WH_*`), and `tag:<name>`.
+
+    Exact labels that don't exist are preserved as-is so callers still report `<label>: no such actor`.
+    Returns `(expanded_labels, unmatched_selectors)`.
+    """
+    if not tokens:
+        return [], []
+    all_actors = list(_ue.level_actors())
+    out = []
+    seen = set()
+    unmatched = []
+    for raw in tokens:
+        tok = str(raw).strip()
+        if not tok:
+            continue
+        if tok.lower().startswith("tag:"):
+            tag_val = tok[4:].strip()
+            hits = [a.get_actor_label() for a in all_actors
+                    if tag_val in {str(t) for t in getattr(a, "tags", [])}]
+            if not hits:
+                unmatched.append(tok)
+            for lbl in sorted(hits):
+                if lbl not in seen:
+                    seen.add(lbl)
+                    out.append(lbl)
+        elif any(ch in tok for ch in ("*", "?", "[")):
+            hits = [a.get_actor_label() for a in all_actors
+                    if fnmatch.fnmatchcase(a.get_actor_label(), tok)]
+            if not hits:
+                unmatched.append(tok)
+            for lbl in sorted(hits):
+                if lbl not in seen:
+                    seen.add(lbl)
+                    out.append(lbl)
+        else:
+            if tok not in seen:
+                seen.add(tok)
+                out.append(tok)
+    return out, unmatched
+
+
 def run_validate(touched_labels=None, scene_wide=False, verbose=False):
     _prune_dead_intents()
     if scene_wide:
@@ -528,16 +571,22 @@ def run_validate(touched_labels=None, scene_wide=False, verbose=False):
                 "line": "validate: clean — no spatial actors in level",
             }
     else:
-        labels = touched_labels or []
-        scope = _spatial_actors(labels)
+        raw_list = [touched_labels] if isinstance(touched_labels, str) else list(touched_labels or [])
+        expanded, unmatched = _expand_selectors(raw_list)
+        scope = _spatial_actors(expanded)
         if not scope:
+            reason = (
+                ", ".join(f"{u}: matched 0 actors" for u in unmatched)
+                if unmatched and not expanded
+                else _unresolved_reason(expanded or raw_list)
+            )
             return {
                 "passed": None,
                 "checked": 0,
                 "intent_free": [],
                 "ground": _empty(GROUND),
                 "penetration": _empty("penetration"),
-                "line": f"validate: nothing to check — {_unresolved_reason(labels)}",
+                "line": f"validate: nothing to check — {reason}",
             }
     neighbors = _neighbors()
     ground_raw, ground_coplanar = _ground_findings(scope)
@@ -700,11 +749,14 @@ def lint(p):
         stand_labels = set() if actor_labels else None
         floor_targets = sorted(actor_labels)
     elif scope != "all":
-        if _ue.find_by_label(scope) is None:
-            return {"error": f"scope '{scope}' is not an actor in this level"}
-        actor_labels = {scope}
+        tokens = [s.strip() for s in scope.split(",") if s.strip()]
+        expanded, unmatched = _expand_selectors(tokens)
+        valid = [lbl for lbl in expanded if _ue.find_by_label(lbl) is not None]
+        if not valid:
+            return {"error": f"scope '{scope}' matched no actors in this level"}
+        actor_labels = set(valid)
         stand_labels = set()
-        floor_targets = [scope]
+        floor_targets = sorted(valid)
 
     # Layer 1: spatial floor
     if floor_targets is None:
@@ -791,7 +843,9 @@ def handle(p):
         res = run_validate(targets, scene_wide=not targets, verbose=bool(p.get("verbose")))
         rline = None
         if targets:
-            rline = render.render_line(targets)
+            expanded, _ = _expand_selectors(targets)
+            if expanded:
+                rline = render.render_line(expanded)
         return {"success": True, "validate": res, "render": rline}
     if op == "lint":
         return lint(p)

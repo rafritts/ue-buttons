@@ -27,7 +27,7 @@ import unreal
 from . import _state
 from . import _ue
 
-_KNOWN_CHECKS = ("logs", "budget", "traverse")
+_KNOWN_CHECKS = ("logs", "budget", "physics", "traverse")
 _DEFAULT_CHECKS = ["logs"]
 _SECONDS_DEFAULT = 10.0
 _SECONDS_CAP = 15.0            # G30: v1 keeps every run inside one HTTP dispatch's budget
@@ -85,6 +85,8 @@ def _start(p, les):
 
     if "budget" in checks:
         _arm_sampler()
+    if "physics" in checks:
+        run_rec["physics_snap"] = _snapshot_physics_actors()
 
     _state.lint_run = run_rec
     les.editor_request_begin_play()
@@ -106,10 +108,14 @@ def _collect(p, les):
 
     elapsed = round(time.time() - run_rec["started"], 1)
     findings = []
+    physics_checked = None
     if "logs" in run_rec["checks"]:
         findings += _log_tail_findings(run_rec)
     if "budget" in run_rec["checks"]:
         findings += _budget_findings(run_rec)
+    if "physics" in run_rec["checks"]:
+        phys_f, physics_checked = _physics_findings(run_rec)
+        findings += phys_f
 
     # teardown — ALWAYS, even if a check raised (B8: every run ends with Play stopped)
     _disarm_sampler()
@@ -118,13 +124,17 @@ def _collect(p, les):
 
     for i, f in enumerate(findings, 1):
         f["n"] = i
-    return {"lint": "done", "checks": run_rec["checks"],
-            "window_seconds": elapsed,
-            "passed": not findings,
-            "findings": findings,
-            "verdict": ("clean — nothing surfaced in the PIE window"
-                        if not findings else
-                        f"{len(findings)} runtime finding(s) in a {elapsed}s window")}
+    phys_note = f" ({physics_checked} physics bodies settled)" if physics_checked is not None and not findings else ""
+    out = {"lint": "done", "checks": run_rec["checks"],
+           "window_seconds": elapsed,
+           "passed": not findings,
+           "findings": findings,
+           "verdict": (f"clean — nothing surfaced in the PIE window{phys_note}"
+                       if not findings else
+                       f"{len(findings)} runtime finding(s) in a {elapsed}s window")}
+    if physics_checked is not None:
+        out["physics_checked"] = physics_checked
+    return out
 
 
 # ── static pre-scan: compile-broken authored Blueprints ───────────────────────────────
@@ -288,10 +298,28 @@ def _budget_findings(run_rec):
                  "next": "re-run with a longer seconds= so the sampler collects more frames"}]
     ms = sorted(f * 1000.0 for f in frames)
     mean = sum(ms) / len(ms)
+    p10 = ms[min(len(ms) - 1, int(round(0.10 * (len(ms) - 1))))]
+    median = ms[len(ms) // 2]
     p95 = ms[min(len(ms) - 1, int(round(0.95 * (len(ms) - 1))))]
     budget = run_rec.get("budget_ms")
     stats = {"frames": len(ms), "mean_ms": round(mean, 2),
              "p95_ms": round(p95, 2), "max_ms": round(ms[-1], 2)}
+    # Detect UE's unfocused background viewport throttle (flat ~8 fps = 125ms or ~3 fps = 333ms).
+    spread = p95 - p10
+    bg_throttled = (
+        spread <= 12.0
+        and ((118.0 <= median <= 135.0 and 118.0 <= p95 <= 135.0)
+             or (315.0 <= median <= 350.0 and 315.0 <= p95 <= 350.0))
+    )
+    if bg_throttled:
+        fps = round(1000.0 / max(median, 1.0), 1)
+        stats["background_throttled"] = True
+        return [{"check": "budget", "severity": "warning",
+                 "summary": f"UE editor appears unfocused (flat {stats['p95_ms']}ms ≈ {fps} fps "
+                            "background throttle, UseLessCPUInBackground) — frame budget inconclusive",
+                 "provenance": "slate post-tick sampler (PIE window)",
+                 "stats": stats,
+                 "next": "focus the UE viewport (or disable UseLessCPUInBackground) and re-run budget check"}]
     if budget is None:
         # No declared budget → report the distribution, don't judge (not a finding).
         return [{"check": "budget", "severity": "info",
@@ -308,6 +336,113 @@ def _budget_findings(run_rec):
                  "stats": stats,
                  "next": "profile the level near the pawn; reduce instance density or draw calls"}]
     return []
+
+
+# ── physics: Chaos rigid-body settle, fall-through, and uncooked-collision audit ──────
+def _snapshot_physics_actors():
+    """Capture editor transforms + expected mass overrides for all physics-simulating actors."""
+    snap = {}
+    for a in _ue.all_actors():
+        try:
+            comp = a.get_component_by_class(unreal.StaticMeshComponent)
+            if comp is None:
+                comp = a.get_component_by_class(unreal.PrimitiveComponent)
+            if comp is None or not comp.is_simulating_physics():
+                continue
+            loc = a.get_actor_location()
+            rot = a.get_actor_rotation()
+            ov_mass = None
+            try:
+                bi = comp.get_editor_property("body_instance")
+                if bi is not None and bi.get_editor_property("override_mass"):
+                    ov_mass = float(bi.get_editor_property("mass_in_kg_override"))
+            except Exception:
+                pass
+            snap[a.get_actor_label()] = {
+                "loc": [float(loc.x), float(loc.y), float(loc.z)],
+                "rot": [float(rot.pitch), float(rot.roll), float(rot.yaw)],
+                "override_mass": ov_mass,
+            }
+        except Exception:
+            continue
+    return snap
+
+
+def _physics_findings(run_rec):
+    """Compare PIE physics actors against pre-PIE editor transforms after the settle window."""
+    snap = run_rec.get("physics_snap") or {}
+    if not snap:
+        return [], 0
+    try:
+        ues = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem)
+        gw = ues.get_game_world()
+    except Exception:
+        gw = None
+    if gw is None:
+        return [{"check": "physics", "severity": "warning",
+                 "summary": "could not resolve PIE game world for physics check",
+                 "provenance": "PIE Chaos settle audit",
+                 "next": "re-run play op=lint checks=['physics']"}], 0
+
+    uncooked, fell, unsettled = [], [], []
+    checked = 0
+    for pa in unreal.GameplayStatics.get_all_actors_of_class(gw, unreal.Actor):
+        lbl = pa.get_actor_label()
+        ref = snap.get(lbl)
+        if ref is None:
+            continue
+        comp = pa.get_component_by_class(unreal.StaticMeshComponent)
+        if comp is None:
+            comp = pa.get_component_by_class(unreal.PrimitiveComponent)
+        if comp is None:
+            continue
+        checked += 1
+        sim = bool(comp.is_simulating_physics())
+        pl = pa.get_actor_location()
+        pr = pa.get_actor_rotation()
+        ex, ey, ez = ref["loc"]
+        ep, er, _eyaw = ref["rot"]
+        dxy = ((pl.x - ex) ** 2 + (pl.y - ey) ** 2) ** 0.5
+        dz = pl.z - ez
+        dtilt = max(abs(pr.pitch - ep), abs(pr.roll - er))
+        mass = float(comp.get_mass()) if sim else 0.0
+        vel = float(comp.get_physics_linear_velocity().length()) if sim else 0.0
+        ov = ref.get("override_mass")
+
+        desc = f"{lbl}: mass={mass:.1f}kg dxy={dxy:.1f}cm dz={dz:+.1f}cm tilt={dtilt:.1f}deg vel={vel:.1f}"
+        if (not sim) or (ov is not None and abs(ov - 1.0) > 0.25 and abs(mass - 1.0) < 0.05):
+            uncooked.append(desc + (f" (expected {ov:.1f}kg)" if ov is not None else " (not simulating)"))
+        elif dz < -5.0 or dxy > 5.0:
+            fell.append(desc)
+        elif dtilt > 5.0 or abs(dz) > 2.5 or dxy > 2.5 or vel > 5.0:
+            unsettled.append(desc)
+
+    findings = []
+    if uncooked:
+        findings.append({
+            "check": "physics", "severity": "error",
+            "summary": f"{len(uncooked)}/{checked} physics body(ies) have uncooked collision or disabled simulation (fallback 1 kg mass)",
+            "provenance": "PIE Chaos settle audit",
+            "sample": uncooked[:_LOG_TAIL_SAMPLE],
+            "next": "rebuild mesh collision via StaticMeshEditorSubsystem.set_collision_complexity(sm, CTF_USE_DEFAULT) or ueb.set_physics()",
+        })
+    if fell:
+        findings.append({
+            "check": "physics", "severity": "error",
+            "summary": f"{len(fell)}/{checked} physics body(ies) fell through support or shifted >5cm on spawn",
+            "provenance": "PIE Chaos settle audit",
+            "sample": fell[:_LOG_TAIL_SAMPLE],
+            "next": "check mesh simple/convex collision bounds and initial clearance above support",
+        })
+    if unsettled:
+        findings.append({
+            "check": "physics", "severity": "warning",
+            "summary": f"{len(unsettled)}/{checked} physics body(ies) tilted (>5deg) or remained unsettled after spawn",
+            "provenance": "PIE Chaos settle audit",
+            "sample": unsettled[:_LOG_TAIL_SAMPLE],
+            "next": "use flat BOX simple collision or lower body_instance.com_nudge for tall/narrow props",
+        })
+    return findings, checked
 
 
 # ── shared ────────────────────────────────────────────────────────────────────────────

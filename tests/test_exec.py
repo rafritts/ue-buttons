@@ -986,6 +986,36 @@ class TestUEButtons2Runtime(unittest.TestCase):
         self.assertTrue(smc.use_ccd)
         self.assertIn("/Game/SimReady/SM_USD_Crate", fake_unreal._state.get("saved_assets", []))
 
+    def test_validate_glob_and_tag_selectors(self):
+        good = fake_unreal.StaticMeshActor("WH_Crate_1", location=(0, 0, 50.5), extent=(30, 20, 50), tags=["ueb", "wh"])
+        bad = fake_unreal.StaticMeshActor("Template_Float", location=(500, 0, 300), extent=(30, 20, 50))
+        fake_unreal._state["actors"].extend([good, bad])
+
+        vr_glob = router.handle("validate", {"op": "run", "targets": "WH_*"})
+        self.assertTrue(vr_glob["validate"]["passed"], vr_glob)
+        self.assertEqual(vr_glob["validate"]["checked"], 1)
+
+        vr_tag = router.handle("validate", {"op": "run", "targets": "tag:wh"})
+        self.assertTrue(vr_tag["validate"]["passed"], vr_tag)
+        self.assertEqual(vr_tag["validate"]["checked"], 1)
+
+        vr_none = router.handle("validate", {"op": "run", "targets": "NOPE_*"})
+        self.assertIsNone(vr_none["validate"]["passed"])
+        self.assertIn("matched 0 actors", vr_none["validate"]["line"])
+
+    def test_level_status_includes_runtime_hash_and_budget_detects_bg_throttle(self):
+        st = router.handle("level", {"op": "status"})
+        self.assertTrue(st["success"])
+        self.assertTrue(isinstance(st.get("runtime_hash"), str) and len(st["runtime_hash"]) == 12)
+
+        from ue_buttons import lint as runtimelint
+        from ue_buttons import _state as ueb_state
+        ueb_state.lint_frames = [0.125] * 20
+        findings = runtimelint._budget_findings({"budget_ms": 16.6})
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["severity"], "warning")
+        self.assertTrue(findings[0]["stats"]["background_throttled"])
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestUEButtons2Runtime)

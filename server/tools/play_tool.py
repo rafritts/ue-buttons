@@ -16,7 +16,7 @@ def play_tool(
         "start", "stop", "census", "lint", "where",
         "playtest_enter", "playtest_exit", "playtest_status",
     ] = "census",
-    checks: tag(list[str] | None, "[lint] runtime checks: ['logs', 'budget'].") = None,
+    checks: tag(list[str] | None, "[lint] runtime checks: ['logs', 'budget', 'physics'].") = None,
     seconds: tag(float | None, "[lint] sampling window in seconds (default 10, cap 15).") = None,
     budget_ms: tag(float | None, "[lint] target p95 frame time budget in ms (e.g. 16.6 for 60fps).") = None,
     view: tag(Literal["first", "third"], "[playtest_enter] camera view.") = "first",

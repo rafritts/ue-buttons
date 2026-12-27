@@ -1,10 +1,27 @@
 """level — bridge/project status, dirty-guarded save/open/new, and World Partition streaming."""
+import hashlib
+from pathlib import Path
 from typing import Literal
 
 from server._core import call_ue, mcp
 from ._common import tag, unknown
 
 _OPS = ["status", "save", "open", "new", "streaming"]
+_REPO_RUNTIME_DIR = Path(__file__).resolve().parents[2] / "runtime" / "ue_buttons"
+
+
+def _repo_runtime_hash() -> str | None:
+    if not _REPO_RUNTIME_DIR.is_dir():
+        return None
+    h = hashlib.sha256()
+    try:
+        for p in sorted(_REPO_RUNTIME_DIR.glob("*.py")):
+            h.update(p.name.encode("utf-8") + b"\0")
+            h.update(p.read_bytes().replace(b"\r\n", b"\n"))
+            h.update(b"\0")
+        return h.hexdigest()[:12]
+    except OSError:
+        return None
 
 
 @mcp.tool(name="level")
@@ -47,10 +64,19 @@ def level_tool(
         lock = "  [WORLD LOCKED]" if d.get("world_locked") else ""
         pie = "  [IN PIE]" if d.get("in_pie") else ""
         dirty = len(d.get("dirty_maps") or []) + len(d.get("dirty_content") or [])
+        ue_h = d.get("runtime_hash")
+        repo_h = _repo_runtime_hash()
+        if ue_h and repo_h and ue_h == repo_h:
+            rt_line = f"  runtime=synced ({ue_h})"
+        elif repo_h:
+            rt_line = f"  ⚠ STALE RUNTIME (ue={ue_h or 'none'} vs repo={repo_h}) — run ./scripts/sync-runtime.sh"
+        else:
+            rt_line = ""
         return (
             f"UE {d.get('engine_version')}  project={d.get('project_dir')}\n"
             f"  level: {d.get('level')} ({d.get('package')}){pie}{lock}\n"
             f"  dirty_pkgs={dirty}  history={d.get('history_depth', 0)}  intents={d.get('intents', 0)}"
+            + (f"\n{rt_line}" if rt_line else "")
         )
     if o == "save":
         still = f"  ⚠ still_dirty={d['still_dirty']}" if d.get("still_dirty") else ""
