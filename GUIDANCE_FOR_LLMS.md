@@ -192,6 +192,44 @@ Ctrl+Z. The honest flag is a feature; plan around it.
   `missing_at_runtime` to be empty before handing the level to a human. Editor-side
   reads can NOT see this defect; only the game-truth census can.
 
+## Phased Python Execution (`exec`) & `ueb` Helpers
+
+For anything the dedicated verbs don't wrap directly — lighting, Deferred Decals,
+Material node graphs, ambient audio, socket hardpoint assembly, batch placement, or
+GeometryScript — reach for **`exec`**, not raw `scripts/probe.sh`. `exec` runs your
+Python/`unreal` code inside **one editor transaction** (`ueb:<id> exec <label>`),
+auto-tags newly spawned non-scaffolding actors with `ueb` (`auto_tag=True`), brackets
+the call with a **SPEC-16 whole-outliner `leveldiff`**, and runs scoped `validate` +
+`render` on mutated `ueb` actors. Pure read-only scripts produce an empty diff and do
+not append to `history` (preserving the 1:1 undo invariant).
+
+- **When to use dedicated verbs vs `exec`:** Use `asset`, `feel`, `validate`, `select
+  op=user`, `terrain`, `spline`, `foliage`, `pcg`, `level`, `play`, and `playtest` for
+  their specialized senses, safety guards, and registries. Use `exec` when composing a
+  multi-actor phase or touching an unwrapped UE subsystem (lights, decals, materials,
+  audio, sockets, batch edits).
+- **Key `ueb` helpers (all cm, +X forward/north, +Y right/east, +Z up):**
+  - `ueb.actor(label)` / `ueb.tag(actor, *tags)` / `ueb.selection()` / `ueb.looking_at()`
+  - `ueb.bounds(actor)` / `ueb.trace(start, end, ignore)` / `ueb.trace_ground(x, y, ignore)`
+  - `ueb.rest_on(actor, target=None, z=None, offset=None)` — base-pivot-safe seat on top
+    of `target`, explicit `z`, or traced ground (`GROUND_SEAT = 0.5 cm`).
+  - `ueb.snap_flush(actor, direction, max_dist=1000.0, offset=None, grid=3)` — 9-point
+    (3×3) face raycast stopping on the proudest hit (wall trim/columns won't clip).
+  - `ueb.attach_socket(child, parent, socket_name, snap=True)` — modular ship/mech/base
+    hardpoint attachment.
+  - `ueb.spawn_asset(query, label, location=(0,0,0), yaw=0, ground=False, tags=None)`
+  - `ueb.spawn_light(kind, label, location, intensity=1000, color=(1,1,1), rotation=(0,0,0), attenuation_radius=None, temperature=None, tags=None)`
+  - `ueb.spawn_decal(material_query, label, location, size=(200,200,100), rotation=(0,-90,0), sort_order=0, tags=None)`
+  - `ueb.material_instance(...)` / `ueb.set_material(actor, material_query, slot=0)`
+  - `ueb.feel(op, **kwargs)` / `ueb.validate(targets, verbose)` / `ueb.expect(...)` / `ueb.assets(query, kind)`
+- **`dry_run=True` & `strict=True`:** Preview a phase's diff and validation with
+  `dry_run=True`, or auto-rollback on failed spatial validation with `strict=True`.
+- **Honest rollback caveat:** Exception, `dry_run`, and `strict` rollbacks issue one
+  editor undo and immediately re-snapshot to check if any newly created keys survived.
+  Non-transactional operations (DynamicMesh geometry edits, foliage instances, saved
+  assets on disk) cannot be undone by `TRANSACTION UNDO` — any surviving actors are
+  reported honestly in `rollback_survivors` so you never assume a clean revert blindly.
+
 ## HITL: the partnership split
 
 The human owns taste and experiential judgment ("does it read as a place", "does the

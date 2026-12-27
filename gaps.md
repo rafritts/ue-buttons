@@ -43,7 +43,9 @@ timeout, poll `/remote/info` and RE-READ state before re-issuing — timed-out w
 completed invisibly.
 
 ### G50 — no lighting surface: a cave interior is pitch black and the agent can't even say so
-Status: OPEN (found 2026-07-04, L2 dogfood — predicted verbatim by the level brief)
+Status: OPEN (found 2026-07-04, L2 dogfood — predicted verbatim by the level brief;
+authoring half now covered by `exec` + `ueb.spawn_light` pending live UE 5.8
+verification — luminance perception remains open)
 
 The L2 cabin sits inside a sealed rock chamber lit only by what bounces through a 5 m
 mouth. The verb surface has no way to author a light (the template sun/skylight are the
@@ -54,7 +56,13 @@ and a numeric light-level sense to make "it's too dark in here" a measurable fin
 instead of a human complaint. PIE-tier check candidate for SPEC-09.
 
 ### G62 — the agent keeps falling back to raw `scripts/probe.sh` editor Python for whole capability categories the verb surface doesn't cover
-Status: OPEN (found 2026-07-05, UEB_ScenicWood dogfood)
+Status: IMPLEMENTED (pending live UE 5.8 verification, 2026-12-26 — added first-class
+guarded `exec` verb in `runtime/ue_buttons/runner.py` + `server/main.py` with `ueb`
+helpers including `spawn_light`, `spawn_decal`, `spawn_asset`, `material_instance`,
+`set_material`, `attach_socket`, `rest_on`, and 9-point `snap_flush`, wrapped in one
+editor transaction, auto-tagging, SPEC-16 `leveldiff`, `dry_run`/`strict` rollback with
+honest non-transactional survivor reporting, and scoped `validate`/`render`. Prune once
+live-verified over RC against UE 5.8.)
 
 Driving a real level to completion repeatedly forced hand-written editor Python over
 `scripts/probe.sh py '...'` — *outside* the legible intent-driven verb surface: unverifiable

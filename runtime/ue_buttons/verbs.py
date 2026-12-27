@@ -27,6 +27,7 @@ from . import level as levelmod
 from . import deixis
 from . import lint as lintmod
 from . import leveldiff
+from . import runner as runnermod
 
 # R4 (SPEC-05): the runtime is verified against this engine version; a session on a
 # different build gets one warning on its first dispatch — trained reflexes may misfire.
@@ -1114,6 +1115,12 @@ def _v_history(p):
     return {"error": f"unknown history op '{op}'"}
 
 
+def _v_exec(p):
+    """Guarded Python/`unreal` phase script execution with `ueb` helpers, single
+    transaction / rollback, SPEC-16 blast-radius diff, and scoped validate/render."""
+    return runnermod.exec_script(p)
+
+
 _VERBS = {
     "add": _v_add,
     "transform": _v_transform,
@@ -1131,4 +1138,5 @@ _VERBS = {
     "play": _v_play,
     "playtest": _v_playtest,
     "validate": _v_validate,
+    "exec": _v_exec,
 }

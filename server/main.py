@@ -656,6 +656,60 @@ def validate(op: Literal["run", "expect", "forget", "intended"] = "run",
     return render(call_ue("validate", p, timeout=timeout))
 
 
+@mcp.tool(name="exec")
+def exec_tool(code: str = None, path: str = None, label: str = "",
+              dry_run: bool = False, strict: bool = False, validate: bool = True,
+              auto_tag: bool = True, diff_mode: Literal["full", "spatial"] = None,
+              verbose: bool = False, timeout: float = 120.0) -> str:
+    """Execute a guarded Python/`unreal` phase script in UE 5.8 (closes G62).
+
+    Pass exactly one of `code` (inline Python) or `path` (path to a .py script file).
+    Runs with `__name__ == "__main__"` (and `__file__` + script dir on `sys.path` when
+    `path=` is given), wrapped in ONE editor transaction (`ueb:<id> exec <label>`),
+    bracketed by a SPEC-16 whole-outliner `leveldiff`, and checked by scoped `validate`
+    + `render` on mutated `ueb` actors. Commits 1:1 to `history` only when the world
+    changed; pure read-only scripts produce an empty diff and do not push history.
+
+    Injects `unreal`, `math`, `random`, and `ueb` helpers (cm, +X fwd, +Y right, +Z up):
+      • ueb.actor(label) / ueb.tag(actor, *tags) / ueb.selection() / ueb.looking_at()
+      • ueb.bounds(actor) / ueb.trace(start, end, ignore) / ueb.trace_ground(x, y, ignore)
+      • ueb.rest_on(actor, target=None, z=None, offset=None)
+      • ueb.snap_flush(actor, direction, max_dist=1000.0, offset=None, grid=3)
+      • ueb.attach_socket(child, parent, socket_name, snap=True)
+      • ueb.spawn_asset(query, label, location=(0,0,0), yaw=0, ground=False, tags=None)
+      • ueb.spawn_light(kind, label, location, intensity=1000, color=(1,1,1),
+                        rotation=(0,0,0), attenuation_radius=None, temperature=None, tags=None)
+      • ueb.spawn_decal(material_query, label, location, size=(200,200,100),
+                        rotation=(0,-90,0), sort_order=0, tags=None)
+      • ueb.material_instance(parent, name, textures=None, scalars=None, folder="/Game/UEB_Materials")
+      • ueb.set_material(actor, material_query, slot=0)
+      • ueb.feel(op, **kwargs) / ueb.validate(targets, verbose) / ueb.expect(...) / ueb.assets(query, kind)
+
+    Guardrails:
+      • auto_tag=True: stamps `ueb` on newly spawned non-scaffolding actors automatically.
+      • dry_run=True: executes, diffs, and validates, then rolls back cleanly.
+      • strict=True: rolls back automatically if scoped validation fails.
+      • Exceptions roll back automatically; non-transactional survivors (DynamicMesh,
+        foliage, saved assets) are reported honestly if undo cannot remove them.
+      • Refused during PIE (B8) — exit Play first.
+    """
+    p = {
+        "label": label,
+        "dry_run": dry_run,
+        "strict": strict,
+        "validate": validate,
+        "auto_tag": auto_tag,
+        "verbose": verbose,
+    }
+    if code is not None:
+        p["code"] = code
+    if path is not None:
+        p["path"] = path
+    if diff_mode is not None:
+        p["diff_mode"] = diff_mode
+    return render(call_ue("exec", p, timeout=timeout))
+
+
 @mcp.resource("guidance://llms")
 def guidance_for_llms() -> str:
     """GUIDANCE_FOR_LLMS.md — battle-tested loops and failure modes, served verbatim.

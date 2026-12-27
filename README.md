@@ -165,7 +165,7 @@ pixels (there is no screenshot/render verb; see the vision policy). New friction
 
 The whole surface was renamed onto UE's own vocabulary in one hard cut (no shims; see
 `docs/SPEC-05-Verb-Alignment.md` for the law and `docs/vision.md` for the why). Current
-roster — 15 verbs, `op=` the one discriminator everywhere:
+roster — 17 verbs, `op=` the one discriminator everywhere:
 
 | verb | drives | note |
 |---|---|---|
@@ -175,8 +175,9 @@ roster — 15 verbs, `op=` the one discriminator everywhere:
 | `pcg` | PCG framework (SPEC-10) | `op=generate/regenerate/cleanup/describe/palette` — code-authored palette graphs |
 | `terrain` | MACRO ≈ Landscape (was `landscape`) | + `op=carve along=<spline>` (from path) |
 | `spline` | SplineComponent (was `path`) | curve + surface strip; carve moved out |
-| `outliner` `level` `play` | the three surfaces `scene` conflated | census/reconcile · streaming + lifecycle `save/new/open/clear` (SPEC-04) · census/start/stop |
+| `outliner` `level` `play` `playtest` | the three surfaces `scene` conflated + drop-in inspection | census/reconcile/snapshot/diff · streaming + lifecycle · PIE census/lint/start/stop/where · debug walk-in |
 | `feel` `validate` | agent-only senses | + `feel op=looking_at` / `play op=where` (deixis, SPEC-06) |
+| `exec` | Guarded Python/`unreal` execution (`runner.py`) | `ueb` helpers, single transaction / rollback, auto-tag, SPEC-16 `leveldiff`, scoped `validate`/`render` (closes G62) |
 
 ## Next design step
 

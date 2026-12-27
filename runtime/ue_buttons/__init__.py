@@ -42,6 +42,7 @@ from . import level
 from . import deixis
 from . import lint
 from . import leveldiff
+from . import runner
 from . import verbs
 
 # Reload order matters: dependencies before dependents, and _state is absent by design.
@@ -49,7 +50,7 @@ from . import verbs
 # rules before asset/foliage — the SPEC-07 engine feeds the classifier and the gates.
 _RELOADABLE = [_ue, relational, rules, asset, material, heightfield, terrain, map_ref,
                spline, foliage, pcg, playtest, render, validate, level, deixis, lint,
-               leveldiff, verbs]
+               leveldiff, runner, verbs]
 
 SENTINEL = "UEB>>>"
 
