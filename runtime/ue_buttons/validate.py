@@ -148,8 +148,31 @@ _NON_GROUNDED_CLASSES = frozenset({
 })
 
 
+def _is_backdrop(actor):
+    """True for non-colliding sky domes / backdrop meshes (e.g. SM_SkySphere) that envelop
+    the entire level and must not trigger false penetration/z-fight findings."""
+    smcs = actor.get_components_by_class(unreal.StaticMeshComponent)
+    if not smcs:
+        return False
+    all_no_col = True
+    for c in smcs:
+        try:
+            sm = c.get_editor_property("static_mesh")
+            if sm is not None and "/Engine/EngineSky/" in sm.get_path_name():
+                return True
+        except Exception:
+            pass
+        try:
+            prof = str(c.get_collision_profile_name())
+            if prof != "NoCollision":
+                all_no_col = False
+        except Exception:
+            all_no_col = False
+    return all_no_col
+
+
 def _is_spatial_prop(actor):
-    if _ue.is_scaffold(actor) or _ue.is_substrate(actor):
+    if _ue.is_scaffold(actor) or _ue.is_substrate(actor) or _is_backdrop(actor):
         return False
     return True
 
@@ -170,7 +193,7 @@ def _spatial_actors(labels):
 def _neighbors():
     out = []
     for a in _ue.level_actors():
-        if _ue.is_substrate(a):
+        if not _is_spatial_prop(a):
             continue
         b = _ue.bounds(a)
         if b["size"] == [0, 0, 0]:
@@ -193,7 +216,9 @@ def _pen_depth(a_label, b_label):
 
 
 def _strict_ov(a, b, i):
-    return a["min"][i] < b["max"][i] and a["max"][i] > b["min"][i]
+    """Overlap strictly above the coplanar band so rotated blocks touching at a shared
+    edge/corner (1e-5 cm float noise) don't fire bogus coplanar z-fight findings."""
+    return (min(a["max"][i], b["max"][i]) - max(a["min"][i], b["min"][i])) > COPLANAR
 
 
 # ── the three spatial detectors ────────────────────────────────────────────────
@@ -307,7 +332,7 @@ def _zfight_findings(scope, neighbors):
                 other = [j for j in range(3) if j != i]
                 if not all(_strict_ov(ba, bb, j) for j in other):
                     continue
-                if _overlaps(ba, bb)[i] <= 0:
+                if _overlaps(ba, bb)[i] <= COPLANAR:
                     continue
                 minc = abs(ba["min"][i] - bb["min"][i]) < COPLANAR
                 maxc = abs(ba["max"][i] - bb["max"][i]) < COPLANAR

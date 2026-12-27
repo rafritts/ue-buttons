@@ -20,13 +20,6 @@ Status: OPEN (authoring covered by `exec` + `ueb.spawn_light`; perception remain
 There is no numeric probe that measures whether an interior space is lit or pitch black.
 Candidate for a future `feel` or `play op=lint` probe.
 
-### G62 — live-verify `exec` + 2.0 toolset against a live UE 5.8 project (FPS Template)
-Status: PENDING LIVE VERIFICATION
-
-The 2.0 7-tool harness (`exec`, `validate`, `feel`, `scene`, `play`, `history`, `level`)
-is implemented and unit/wire-tested; prune once live-verified over Remote Control `:30010`
-against the running UE 5.8 editor.
-
 ### G63 — SPEC-16 `leveldiff` does not split WorldPartition `removed` into deleted vs streamed-out
 Status: OPEN
 

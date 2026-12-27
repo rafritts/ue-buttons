@@ -71,11 +71,20 @@ def _assets_under(root, class_names=None):
     return _ar().get_assets(f)
 
 
+_INTERNAL_ROOTS = frozenset({
+    "__ExternalActors__", "__ExternalObjects__", "Collections", "Developers", "Python",
+})
+
+
 def _game_roots():
-    """Top-level /Game/<Root> folders (the packs)."""
+    """Top-level /Game/<Root> folders (excluding UE internal plumbing roots)."""
     paths = unreal.EditorAssetLibrary.list_assets("/Game", recursive=False,
                                                   include_folder=True)
-    return sorted({p.rstrip("/").split("/")[-1] for p in paths if p.endswith("/")})
+    return sorted({
+        p.rstrip("/").split("/")[-1]
+        for p in paths
+        if p.endswith("/") and p.rstrip("/").split("/")[-1] not in _INTERNAL_ROOTS
+    })
 
 
 # ── family inference ─────────────────────────────────────────────────────────────

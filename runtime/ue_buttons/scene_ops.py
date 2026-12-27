@@ -91,7 +91,7 @@ def inspect_actor(target):
         try:
             mob = c.get_editor_property("mobility")
             if mob is not None:
-                ci["mobility"] = str(mob).split(".")[-1]
+                ci["mobility"] = getattr(mob, "name", None) or str(mob).split(".")[-1].split(":")[0]
         except Exception:
             pass
         if isinstance(c, unreal.StaticMeshComponent):

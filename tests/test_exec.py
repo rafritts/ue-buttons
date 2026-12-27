@@ -738,6 +738,17 @@ class TestUEButtons2Runtime(unittest.TestCase):
         })
         self.assertIn("error", zf)
 
+    def test_sky_sphere_and_edge_touch_do_not_false_flag(self):
+        sky = fake_unreal.StaticMeshActor("SM_SkySphere", location=(0, 0, 0), extent=(1600000, 1600000, 1600000))
+        sky._components[0].static_mesh = fake_unreal.StaticMesh("SM_SkySphere", "/Engine/EngineSky/SM_SkySphere.SM_SkySphere")
+        a = fake_unreal.StaticMeshActor("BlockA", location=(-150, 0, 100.5), extent=(150, 100, 100))
+        # Touches BlockA along X=-0.00001 (float noise) with same Z=[0.5, 200.5] — NOT a z-fight!
+        b = fake_unreal.StaticMeshActor("BlockB", location=(149.99999, 0, 100.5), extent=(150, 100, 100))
+        fake_unreal._state["actors"].extend([sky, a, b])
+
+        vr = router.handle("validate", {"op": "run"})
+        self.assertTrue(vr["validate"]["passed"], vr["validate"]["line"])
+
     def test_indoor_ground_check_ignores_ceiling_overhead(self):
         crate = fake_unreal.StaticMeshActor("IndoorCrate", location=(0, 0, 50.5), extent=(50, 50, 50))
         ceiling = fake_unreal.StaticMeshActor("Ceiling", location=(0, 0, 350), extent=(500, 500, 10))

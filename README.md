@@ -18,11 +18,12 @@ A focused **7-tool** MCP server and Unreal Engine 5.8 in-editor Python runtime b
 
 1. **Enable Remote Control + Python in your UE 5.8 project:**
    - Enable `PythonScriptPlugin` and `RemoteControl` in `<Project>.uproject`.
-   - Add to `Config/DefaultRemoteControl.ini` (restart editor after editing):
+   - Add to `Config/DefaultRemoteControl.ini` (restart editor after editing, or toggle in Project Settings → Remote Control → Security):
      ```ini
      [/Script/RemoteControlCommon.RemoteControlSettings]
-     bEnableRemotePythonExecution=True
      bAllowAnyRemoteFunctionCall=True
+     bRestrictServerAccess=True
+     bEnableRemotePythonExecution=True
      ```
 2. **Deploy the runtime into the open UE project:**
    ```bash

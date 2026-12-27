@@ -17,7 +17,7 @@ from . import runner as runnermod
 from . import scene_ops
 from . import validate as validatemod
 
-VERIFIED_UE = "5.8"
+VERIFIED_UE = ("5.8", "5.9")
 
 
 def _unstringify(params):
@@ -184,7 +184,7 @@ def handle(verb, params):
                 ver = unreal.SystemLibrary.get_engine_version()
                 if not ver.startswith(VERIFIED_UE):
                     result.setdefault("notes", []).append(
-                        f"Engine is {ver.split('-')[0]} (runtime verified against UE {VERIFIED_UE})"
+                        f"Engine is {ver.split('-')[0]} (runtime verified against UE {'/'.join(VERIFIED_UE)})"
                     )
             except Exception:
                 pass

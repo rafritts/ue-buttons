@@ -72,6 +72,29 @@ def _as_actor(actor_or_label):
     return actor_or_label
 
 
+def _modify(actor, *extra_comps):
+    """Record actor + root/extra components into UE's active undo transaction buffer.
+    Without modify(), Python set_actor_location/set_material edits produce an empty
+    transaction that UE drops from the undo stack (desyncing 1:1 history/rollback)."""
+    if hasattr(actor, "modify"):
+        try:
+            actor.modify()
+        except Exception:
+            pass
+    try:
+        rc = actor.get_editor_property("root_component")
+        if rc is not None and hasattr(rc, "modify"):
+            rc.modify()
+    except Exception:
+        pass
+    for c in extra_comps:
+        if c is not None and hasattr(c, "modify"):
+            try:
+                c.modify()
+            except Exception:
+                pass
+
+
 def _ensure_tags(actor, extra_tags=None):
     have = {str(t) for t in getattr(actor, "tags", [])}
     cur = list(getattr(actor, "tags", []))
@@ -85,6 +108,7 @@ def _ensure_tags(actor, extra_tags=None):
             have.add(s)
             added.append(s)
     if added:
+        _modify(actor)
         actor.tags = cur
     return added
 
@@ -244,6 +268,12 @@ class UEBHelpers:
         a = _as_actor(actor_or_label)
         return _ensure_tags(a, tags)
 
+    def modify(self, actor_or_label, *extra_comps):
+        """Record actor (+ root & optional components) in UE's undo buffer before raw edits."""
+        a = _as_actor(actor_or_label)
+        _modify(a, *extra_comps)
+        return a
+
     def inspect(self, actor_or_label):
         a = _as_actor(actor_or_label)
         return scene_ops.inspect_actor(a.get_actor_label())
@@ -291,6 +321,7 @@ class UEBHelpers:
         loc = a.get_actor_location()
         new_z = desired_center_z - delta[2]
         dz = (support_z + off) - zmin
+        _modify(a)
         a.set_actor_location(unreal.Vector(loc.x, loc.y, new_z), False, False)
         return {
             "actor": a.get_actor_label(),
@@ -332,6 +363,7 @@ class UEBHelpers:
         gap_before = best_dist - push
         shift = gap_before - off
         loc = a.get_actor_location()
+        _modify(a)
         a.set_actor_location(
             unreal.Vector(loc.x + d[0] * shift, loc.y + d[1] * shift, loc.z + d[2] * shift),
             False,
@@ -350,6 +382,7 @@ class UEBHelpers:
         c = _as_actor(child)
         p = _as_actor(parent)
         rule = unreal.AttachmentRule.SNAP_TO_TARGET if snap else unreal.AttachmentRule.KEEP_WORLD
+        _modify(c)
         c.attach_to_actor(p, unreal.Name(str(socket_name)), rule, rule, unreal.AttachmentRule.KEEP_WORLD, False)
         return {
             "child": c.get_actor_label(),
@@ -450,6 +483,7 @@ class UEBHelpers:
         smc = a.get_component_by_class(unreal.StaticMeshComponent)
         if smc is None:
             raise ValueError(f"Actor '{a.get_actor_label()}' has no StaticMeshComponent")
+        _modify(a, smc)
         smc.set_material(int(slot), mat)
         return {"actor": a.get_actor_label(), "slot": int(slot), "material": mpath}
 
