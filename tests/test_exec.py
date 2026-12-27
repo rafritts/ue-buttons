@@ -639,6 +639,20 @@ class TestUEButtons2Runtime(unittest.TestCase):
         self.assertTrue(err["rolled_back"])
         self.assertEqual(fake_unreal._state["actors"], [])
 
+    def test_exception_before_mutation_does_not_undo_previous_commit(self):
+        r1 = router.handle("exec", {
+            "label": "keep_me",
+            "code": "ueb.spawn_asset('SM_Crate', 'Keeper', location=(0, 0, 50.5))\n",
+        })
+        self.assertTrue(r1["success"], r1)
+        # Exception with zero mutations must NOT pop keep_me!
+        r2 = router.handle("exec", {
+            "label": "lookup_fail",
+            "code": "ueb.actor('DoesNotExist')\n",
+        })
+        self.assertFalse(r2["success"])
+        self.assertEqual([a.get_actor_label() for a in fake_unreal._state["actors"]], ["Keeper"])
+
     def test_strict_validation_rolls_back_floating_actor(self):
         res = router.handle("exec", {
             "label": "float_strict",
@@ -747,6 +761,24 @@ class TestUEButtons2Runtime(unittest.TestCase):
         fake_unreal._state["actors"].extend([sky, a, b])
 
         vr = router.handle("validate", {"op": "run"})
+        self.assertTrue(vr["validate"]["passed"], vr["validate"]["line"])
+
+    def test_ground_check_handles_hollow_rim_or_slatted_support(self):
+        top_crate = fake_unreal.StaticMeshActor("TopCrate", location=(0, 0, 75.5), extent=(30, 20, 12))
+        floor = fake_unreal.StaticMeshActor("Floor", location=(0, 0, -5), extent=(500, 500, 5))
+        rim = fake_unreal.StaticMeshActor("BottomCrateRim", location=(0, 0, 51), extent=(30, 20, 12))
+        fake_unreal._state["actors"].extend([top_crate, floor, rim])
+
+        # Center ray drops through open crate cavity to z=0; inset corners hit crate rim at z=63!
+        def trace_fn(start, end, ignore):
+            if end.z < start.z:
+                if abs(start.x) < 1.0 and abs(start.y) < 1.0:
+                    return (start.x, start.y, 0.0), floor
+                return (start.x, start.y, 63.0), rim
+            return None
+
+        fake_unreal._state["trace_fn"] = trace_fn
+        vr = router.handle("validate", {"op": "run", "targets": "TopCrate"})
         self.assertTrue(vr["validate"]["passed"], vr["validate"]["line"])
 
     def test_indoor_ground_check_ignores_ceiling_overhead(self):

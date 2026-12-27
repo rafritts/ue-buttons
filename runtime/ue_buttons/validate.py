@@ -223,10 +223,34 @@ def _strict_ov(a, b, i):
 
 # ── the three spatial detectors ────────────────────────────────────────────────
 
+def _trace_support_z(actor, b, sx, sy, base_z):
+    """9-point (3×3) bottom-footprint downward trace (center + 4 edge midpoints + 4 corners
+    at 0.48 half-extent) returning the highest supporting surface z beneath the actor.
+    Catches thin hollow crate rims, slatted pallets, and table legs reliably."""
+    top_z = max(base_z + 5.0, b["center"][2])
+    bot_z = base_z - 100000.0
+    hx = b["size"][0] * 0.48
+    hy = b["size"][1] * 0.48
+    pts = [(sx, sy)]
+    if hx > 2.0 and hy > 2.0:
+        for dx in (-hx, 0.0, hx):
+            for dy in (-hy, 0.0, hy):
+                if dx != 0.0 or dy != 0.0:
+                    pts.append((sx + dx, sy + dy))
+    hits = []
+    for px, py in pts:
+        z = _ue.trace_ground(px, py, ignore=[actor], top=top_z, bottom=bot_z)
+        if z is not None:
+            hits.append(z)
+    if not hits:
+        return None
+    return max(hits)
+
+
 def _ground_findings(scope):
-    """Indoor-safe downward ground check: casts from actor's center Z downward (ignoring
-    self), hitting StaticMesh floors, ramps, platforms, or Landscape beneath without
-    hitting ceilings overhead. Skips lights/decals/cameras and floor slabs resting at z<=0."""
+    """Indoor-safe downward ground check: casts 5-point footprint traces from actor center Z
+    downward (ignoring self), hitting StaticMesh floors, slatted pallets, hollow crate rims,
+    ramps, or Landscape beneath without hitting ceilings overhead."""
     out, coplanar = [], []
     for lbl, b in scope:
         a = _ue.find_by_label(lbl)
@@ -235,8 +259,7 @@ def _ground_findings(scope):
         if a.get_class().get_name() in _NON_GROUNDED_CLASSES:
             continue
         sx, sy, base_z = _ue.support_point(a, b)
-        top_z = max(base_z + 5.0, b["center"][2])
-        gz = _ue.trace_ground(sx, sy, ignore=[a], top=top_z, bottom=base_z - 100000.0)
+        gz = _trace_support_z(a, b, sx, sy, base_z)
         if gz is None:
             # A foundation floor slab sitting at/below z=0 with nothing underneath is the floor.
             if base_z <= GROUND_EPS and max(b["size"][0], b["size"][1]) >= 400.0:

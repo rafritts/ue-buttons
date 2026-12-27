@@ -308,8 +308,7 @@ class UEBHelpers:
             off = 0.0 if offset is None else float(offset)
         else:
             cx, cy = b["center"][0], b["center"][1]
-            top_z = max(zmin + 5.0, b["center"][2])
-            gz = _ue.trace_ground(cx, cy, ignore=[a], top=top_z, bottom=zmin - 100000.0)
+            gz = validatemod._trace_support_z(a, b, cx, cy, zmin)
             if gz is None:
                 gz = _ue.trace_ground(cx, cy, ignore=[a])
             if gz is None:
@@ -487,6 +486,194 @@ class UEBHelpers:
         smc.set_material(int(slot), mat)
         return {"actor": a.get_actor_label(), "slot": int(slot), "material": mpath}
 
+    def import_usd(self, usd_path, destination_root="/Game/SimReady", name=None,
+                   collision="convex_hull", collapse_kinds=255, merge_multipart=True, replace=False):
+        """Import a .usd/.usda/.usdc file as reusable StaticMesh + Material + Texture assets.
+
+        Accepts Windows paths or WSL `/mnt/<drive>/...` paths (auto-translated). Idempotent
+        when `replace=False`: reuses an existing merged `SM_<name>` or primary StaticMesh.
+        When `merge_multipart=True` and a USD splits into >1 meshes (e.g. articulated SimReady
+        props like forklifts, cabinets, workbenches), automatically merges all parts at their
+        authored USD transforms into one reusable `SM_<name>` StaticMesh with all PBR materials
+        preserved and convex-decomposition collision generated.
+        """
+        import re
+        raw = str(usd_path).strip()
+        m = re.match(r"^/mnt/([a-zA-Z])/(.*)$", raw)
+        win_path = f"{m.group(1).upper()}:/{m.group(2)}" if m else raw
+        if not os.path.isfile(win_path):
+            raise FileNotFoundError(f"USD file not found: {win_path}")
+
+        sub = (name or os.path.splitext(os.path.basename(win_path))[0]).strip()
+        dest = f"{destination_root.rstrip('/')}/{sub}"
+        merged_base = f"{dest}/{sub}"
+        merged_pkg = f"{dest}/SM_{sub}"
+        smes = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+
+        def _ensure_collision(mesh_obj):
+            if smes is None or mesh_obj is None:
+                return 0
+            cnt = smes.get_convex_collision_count(mesh_obj) + smes.get_simple_collision_count(mesh_obj)
+            if cnt == 0 and str(collision).strip().lower() != "none":
+                smes.set_convex_decomposition_collisions(mesh_obj, 8, 16, 100000)
+                cnt = smes.get_convex_collision_count(mesh_obj) + smes.get_simple_collision_count(mesh_obj)
+            return int(cnt)
+
+        def _mesh_info(ap, obj):
+            bb = obj.get_bounding_box()
+            sz = [round(bb.max.x - bb.min.x, 1),
+                  round(bb.max.y - bb.min.y, 1),
+                  round(bb.max.z - bb.min.z, 1)]
+            mn = [round(bb.min.x, 1), round(bb.min.y, 1), round(bb.min.z, 1)]
+            return {
+                "path": ap.split(".")[0],
+                "name": obj.get_name(),
+                "tris": int(obj.get_num_triangles(0)),
+                "size_cm": sz,
+                "min_cm": mn,
+                "materials": len(obj.static_materials),
+            }
+
+        def _scan_meshes(folder):
+            found = []
+            for ap in unreal.EditorAssetLibrary.list_assets(folder, recursive=True):
+                obj = _ue.load_asset(ap)
+                if isinstance(obj, unreal.StaticMesh):
+                    found.append(_mesh_info(ap, obj))
+            found.sort(key=lambda e: -e["tris"])
+            return found
+
+        if not replace:
+            existing_merged = _ue.load_asset(merged_pkg)
+            if isinstance(existing_merged, unreal.StaticMesh):
+                info = _mesh_info(merged_pkg, existing_merged)
+                info["collision_shapes"] = _ensure_collision(existing_merged)
+                return {"reused": True, "merged": True, "destination": dest,
+                        "meshes": [info], "primary": info["path"]}
+            if unreal.EditorAssetLibrary.does_directory_exist(dest):
+                existing = _scan_meshes(dest)
+                if len(existing) == 1 or (existing and not merge_multipart):
+                    obj0 = _ue.load_asset(existing[0]["path"])
+                    existing[0]["collision_shapes"] = _ensure_collision(obj0)
+                    return {"reused": True, "merged": False, "destination": dest,
+                            "meshes": existing, "primary": existing[0]["path"]}
+
+        col_map = {
+            "none": unreal.UsdCollisionType.NONE,
+            "cube": unreal.UsdCollisionType.CUBE,
+            "sphere": unreal.UsdCollisionType.SPHERE,
+            "capsule": unreal.UsdCollisionType.CAPSULE,
+            "convex_hull": unreal.UsdCollisionType.CONVEX_HULL,
+            "convex_decomposition": unreal.UsdCollisionType.CONVEX_DECOMPOSITION,
+            "mesh_simplification": unreal.UsdCollisionType.MESH_SIMPLIFICATION,
+        }
+        col_enum = col_map.get(str(collision).strip().lower(), unreal.UsdCollisionType.CONVEX_HULL)
+
+        def _make_opts(import_actors):
+            opt = unreal.UsdStageImportOptions()
+            opt.set_editor_property("import_actors", bool(import_actors))
+            opt.set_editor_property("import_geometry", True)
+            opt.set_editor_property("import_materials", True)
+            opt.set_editor_property("import_only_used_materials", True)
+            opt.set_editor_property("merge_identical_material_slots", True)
+            opt.set_editor_property("use_prim_kinds_for_collapsing", True)
+            opt.set_editor_property("kinds_to_collapse", int(collapse_kinds))
+            opt.set_editor_property("fallback_collision_type", col_enum)
+            opt.set_editor_property("render_context_to_import", unreal.Name(""))
+            return opt
+
+        def _run_task(import_actors, do_replace, do_save):
+            task = unreal.AssetImportTask()
+            task.set_editor_property("automated", True)
+            task.set_editor_property("filename", win_path)
+            task.set_editor_property("destination_path", dest)
+            task.set_editor_property("replace_existing", bool(do_replace))
+            task.set_editor_property("save", bool(do_save))
+            task.set_editor_property("options", _make_opts(import_actors))
+            task.set_editor_property("factory", unreal.UsdStageImportFactory())
+            unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+            return task
+
+        # Step 1: import assets if not already present (or replacing)
+        meshes = _scan_meshes(dest) if (not replace and unreal.EditorAssetLibrary.does_directory_exist(dest)) else []
+        if not meshes or replace:
+            _run_task(import_actors=False, do_replace=replace, do_save=True)
+            meshes = _scan_meshes(dest)
+        if not meshes:
+            raise RuntimeError(f"USD import produced no StaticMeshes under {dest} from {win_path}")
+
+        # Step 2: single-mesh USD — ensure collision & save
+        if len(meshes) == 1 or not merge_multipart:
+            obj0 = _ue.load_asset(meshes[0]["path"])
+            meshes[0]["collision_shapes"] = _ensure_collision(obj0)
+            unreal.EditorAssetLibrary.save_asset(meshes[0]["path"])
+            return {"reused": False, "merged": False, "destination": dest,
+                    "meshes": meshes, "primary": meshes[0]["path"]}
+
+        # Step 3: multi-part USD — spawn authored hierarchy, bake into single SM_<name>, clean up
+        eas = _ue.actor_subsystem()
+        before_paths = {a.get_path_name() for a in eas.get_all_level_actors()}
+        spawned = []
+        temp_smas = []
+        try:
+            _run_task(import_actors=True, do_replace=False, do_save=False)
+            spawned = [a for a in eas.get_all_level_actors() if a.get_path_name() not in before_paths]
+            for a in spawned:
+                for smc in a.get_components_by_class(unreal.StaticMeshComponent):
+                    sm = smc.get_editor_property("static_mesh")
+                    if sm is None:
+                        continue
+                    wt = smc.get_world_transform()
+                    sma = eas.spawn_actor_from_class(
+                        unreal.StaticMeshActor, wt.translation, wt.rotation.rotator()
+                    )
+                    sma.set_actor_scale3d(wt.scale3d)
+                    dst = sma.static_mesh_component
+                    dst.set_static_mesh(sm)
+                    for slot in range(smc.get_num_materials()):
+                        mat = smc.get_material(slot)
+                        if mat is not None:
+                            dst.set_material(slot, mat)
+                    temp_smas.append(sma)
+            if not temp_smas:
+                raise RuntimeError(f"Multi-part USD '{win_path}' spawned no StaticMeshComponents")
+            mopts = unreal.MergeStaticMeshActorsOptions()
+            mopts.set_editor_property("spawn_merged_actor", False)
+            mopts.set_editor_property("destroy_source_actors", True)
+            mopts.set_editor_property("base_package_name", merged_base)
+            ms = mopts.get_editor_property("mesh_merging_settings")
+            ms.set_editor_property("merge_materials", False)
+            ms.set_editor_property("merge_physics_data", True)
+            ms.set_editor_property("pivot_type", unreal.MeshMergePivotType.WORLD_ORIGIN)
+            mopts.set_editor_property("mesh_merging_settings", ms)
+            smes.merge_static_mesh_actors(temp_smas, mopts)
+        finally:
+            for s in temp_smas:
+                try:
+                    eas.destroy_actor(s)
+                except Exception:
+                    pass
+            for a in spawned:
+                try:
+                    eas.destroy_actor(a)
+                except Exception:
+                    pass
+
+        merged_obj = _ue.load_asset(merged_pkg)
+        if not isinstance(merged_obj, unreal.StaticMesh):
+            raise RuntimeError(f"Merged StaticMesh not found at '{merged_pkg}'")
+        info = _mesh_info(merged_pkg, merged_obj)
+        info["collision_shapes"] = _ensure_collision(merged_obj)
+        unreal.EditorAssetLibrary.save_asset(merged_pkg)
+        return {
+            "reused": False,
+            "merged": True,
+            "part_count": len(temp_smas),
+            "destination": dest,
+            "meshes": [info],
+            "primary": info["path"],
+        }
+
     # ── Blueprint DSL & compile helpers (UE 5.8 EditorToolset) ────────────────
     def compile_bp(self, bp_path):
         bp = _ue.load_asset(bp_path)
@@ -544,7 +731,12 @@ def _auto_tag_new_actors(before_keys):
     return tagged
 
 
-def _rollback(before_keys, mode):
+def _rollback(before_keys, mode, delta=None):
+    """Undo the single exec transaction iff the script actually mutated the level.
+    Calling TRANSACTION UNDO after an empty/read-only transaction would pop the
+    PREVIOUS commit off UE's undo stack!"""
+    if delta is not None and not (delta["added"] or delta["removed"] or delta["changed"]):
+        return True, []
     _ue.undo(1)
     post_rb = leveldiff.snapshot(mode)
     survivors = sorted(post_rb[k]["label"] for k in post_rb if k not in before_keys)
@@ -664,7 +856,7 @@ def exec_script(params):
 
     # Exception rollback path
     if err_msg is not None:
-        rb_ok, survivors = _rollback(before_keys, mode)
+        rb_ok, survivors = _rollback(before_keys, mode, delta=delta)
         out = {
             "success": False,
             "executed": label,
@@ -698,7 +890,7 @@ def exec_script(params):
 
     # Dry-run rollback path
     if dry_run:
-        rb_ok, survivors = _rollback(before_keys, mode)
+        rb_ok, survivors = _rollback(before_keys, mode, delta=delta)
         out = {
             "success": True,
             "executed": label,
@@ -724,7 +916,7 @@ def exec_script(params):
 
     # Strict validation rollback path
     if strict and isinstance(vres, dict) and vres.get("passed") is False:
-        rb_ok, survivors = _rollback(before_keys, mode)
+        rb_ok, survivors = _rollback(before_keys, mode, delta=delta)
         out = {
             "success": False,
             "executed": label,
