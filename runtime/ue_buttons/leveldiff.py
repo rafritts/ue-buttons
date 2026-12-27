@@ -108,6 +108,21 @@ def _walk(obj, prefix, into, denylist):
             continue
 
 
+_SKIP_COMPONENT_CLASSES = ("BillboardComponent", "MaterialBillboardComponent", "ArrowComponent")
+
+
+def _skip_component(comp):
+    cname = type(comp).__name__
+    if cname in _SKIP_COMPONENT_CLASSES:
+        return True
+    try:
+        if comp.get_class().get_name() in _SKIP_COMPONENT_CLASSES:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _actor_state(actor, mode):
     state = {}
     loc = actor.get_actor_location()
@@ -126,6 +141,8 @@ def _actor_state(actor, mode):
     except Exception:
         comps = []
     for c in comps:
+        if _skip_component(c):
+            continue
         try:
             _walk(c, "comp:" + c.get_name() + "/", state, _TRANSIENT_DENYLIST)
         except Exception:

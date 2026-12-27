@@ -59,43 +59,58 @@ def _find_intent(check, a, b):
     return None
 
 
-def _actor_tags(label):
-    a = _ue.find_by_label(label)
+def _actor_tags(label, actor_map=None):
+    a = actor_map.get(label) if actor_map is not None else _ue.find_by_label(label)
     return {str(t) for t in getattr(a, "tags", [])} if a is not None else set()
 
 
-def _token_matches(token, actor_label):
+def _token_matches(token, actor_label, actor_map=None, tag_cache=None):
     if token == actor_label:
         return True
-    return token in _actor_tags(actor_label)
+    if tag_cache is not None:
+        tags = tag_cache.get(actor_label)
+        if tags is None:
+            tags = _actor_tags(actor_label, actor_map)
+            tag_cache[actor_label] = tags
+        return token in tags
+    return token in _actor_tags(actor_label, actor_map)
 
 
-def _intent_for(check, x, y):
+def _intent_for(check, x, y, actor_map=None, tag_cache=None):
     for e in _state.intents:
         if e["check"] != check:
             continue
         ea, eb = e["a"], e["b"]
         if check == GROUND:
-            if _token_matches(ea, x) and eb == GROUND:
+            if _token_matches(ea, x, actor_map, tag_cache) and eb == GROUND:
                 return e
             continue
-        if (_token_matches(ea, x) and _token_matches(eb, y)) or \
-           (_token_matches(ea, y) and _token_matches(eb, x)):
+        if (_token_matches(ea, x, actor_map, tag_cache) and _token_matches(eb, y, actor_map, tag_cache)) or \
+           (_token_matches(ea, y, actor_map, tag_cache) and _token_matches(eb, x, actor_map, tag_cache)):
             return e
     return None
 
 
-def _tag_exists(tok):
+def _tag_exists(tok, all_tags=None):
+    if all_tags is not None:
+        return tok in all_tags
     return any(tok in _actor_tags(a.get_actor_label()) for a in _ue.level_actors())
 
 
-def _prune_dead_intents():
+def _prune_dead_intents(actor_map=None):
+    if actor_map is None:
+        all_lvl = _ue.level_actors()
+        actor_map = {a.get_actor_label(): a for a in all_lvl}
+    all_tags = set()
+    for a in actor_map.values():
+        for t in getattr(a, "tags", []):
+            all_tags.add(str(t))
     changed = False
     for e in list(_state.intents):
         for tok in (e["a"], e["b"]):
             if tok == GROUND:
                 continue
-            if _ue.find_by_label(tok) is None and not _tag_exists(tok):
+            if tok not in actor_map and not _tag_exists(tok, all_tags):
                 _state.intents.remove(e)
                 changed = True
                 break
@@ -178,28 +193,37 @@ def _is_spatial_prop(actor):
     return True
 
 
-def _spatial_actors(labels):
+def _spatial_actors(labels, actor_map=None, bounds_cache=None):
     out = []
     for lbl in labels:
-        a = _ue.find_by_label(lbl)
+        a = actor_map.get(lbl) if actor_map is not None else _ue.find_by_label(lbl)
         if a is None or not _is_spatial_prop(a):
             continue
-        b = _ue.bounds(a)
+        b = bounds_cache.get(lbl) if bounds_cache is not None else None
+        if b is None:
+            b = _ue.solid_bounds(a)
+            if bounds_cache is not None:
+                bounds_cache[lbl] = b
         if b["size"] == [0, 0, 0]:
             continue
         out.append((lbl, b))
     return out
 
 
-def _neighbors():
+def _neighbors(level_list=None, bounds_cache=None):
     out = []
-    for a in _ue.level_actors():
+    for a in (level_list if level_list is not None else _ue.level_actors()):
         if not _is_spatial_prop(a):
             continue
-        b = _ue.bounds(a)
+        lbl = a.get_actor_label()
+        b = bounds_cache.get(lbl) if bounds_cache is not None else None
+        if b is None:
+            b = _ue.solid_bounds(a)
+            if bounds_cache is not None:
+                bounds_cache[lbl] = b
         if b["size"] == [0, 0, 0]:
             continue
-        out.append((a.get_actor_label(), b))
+        out.append((lbl, b))
     return out
 
 
@@ -212,7 +236,7 @@ def _pen_depth(a_label, b_label):
     b = _ue.find_by_label(b_label)
     if a is None or b is None:
         return 0.0
-    ov = _overlaps(_ue.bounds(a), _ue.bounds(b))
+    ov = _overlaps(_ue.solid_bounds(a), _ue.solid_bounds(b))
     return round(min(ov), 2) if all(o > 0 for o in ov) else 0.0
 
 
@@ -248,13 +272,13 @@ def _trace_support_z(actor, b, sx, sy, base_z):
     return max(hits)
 
 
-def _ground_findings(scope):
-    """Indoor-safe downward ground check: casts 5-point footprint traces from actor center Z
+def _ground_findings(scope, actor_map=None):
+    """Indoor-safe downward ground check: casts 9-point footprint traces from actor center Z
     downward (ignoring self), hitting StaticMesh floors, slatted pallets, hollow crate rims,
     ramps, or Landscape beneath without hitting ceilings overhead."""
     out, coplanar = [], []
     for lbl, b in scope:
-        a = _ue.find_by_label(lbl)
+        a = actor_map.get(lbl) if actor_map is not None else _ue.find_by_label(lbl)
         if a is None:
             continue
         if a.get_class().get_name() in _NON_GROUNDED_CLASSES:
@@ -294,90 +318,92 @@ def _ground_findings(scope):
     return out, coplanar
 
 
-def _penetration_findings(scope, neighbors):
-    out = []
-    scope_names = {lbl for lbl, _ in scope}
+def _solid_pairs(scope, neighbors, actor_map=None, pad=0.0):
+    """Fast X-axis sweep-and-prune over grounded solid actor pairs (avoids O(S×N²) UE scans)."""
+    def _is_grounded_cls(lbl):
+        a = actor_map.get(lbl) if actor_map is not None else _ue.find_by_label(lbl)
+        return a is None or a.get_class().get_name() not in _NON_GROUNDED_CLASSES
+
+    solid_scope = [(la, ba) for la, ba in scope if _is_grounded_cls(la)]
+    solid_nb = [(lb, bb) for lb, bb in neighbors if _is_grounded_cls(lb)]
+    solid_nb.sort(key=lambda item: item[1]["min"][0])
+    scope_names = {lbl for lbl, _ in solid_scope}
     seen = set()
-    for la, ba in scope:
-        aa = _ue.find_by_label(la)
-        if aa is not None and aa.get_class().get_name() in _NON_GROUNDED_CLASSES:
-            continue
-        for lb, bb in neighbors:
+
+    for la, ba in solid_scope:
+        amin_x = ba["min"][0] - pad
+        amax_x = ba["max"][0] + pad
+        amin_y = ba["min"][1] - pad
+        amax_y = ba["max"][1] + pad
+        amin_z = ba["min"][2] - pad
+        amax_z = ba["max"][2] + pad
+        for lb, bb in solid_nb:
+            if bb["min"][0] > amax_x:
+                break
             if lb == la:
                 continue
-            ab = _ue.find_by_label(lb)
-            if ab is not None and ab.get_class().get_name() in _NON_GROUNDED_CLASSES:
+            if bb["max"][0] < amin_x or bb["max"][1] < amin_y or bb["min"][1] > amax_y or bb["max"][2] < amin_z or bb["min"][2] > amax_z:
                 continue
             key = frozenset((la, lb))
             if key in seen:
                 continue
             if lb in scope_names:
                 seen.add(key)
-            ov = _overlaps(ba, bb)
-            if not all(o > 0 for o in ov):
-                continue
-            axis = min(range(3), key=lambda i: ov[i])
-            depth = round(ov[axis], 1)
-            if depth < PEN_FLOOR:
-                continue
-            sign = 1.0 if ba["center"][axis] >= bb["center"][axis] else -1.0
-            nudge = [0.0, 0.0, 0.0]
-            nudge[axis] = round(sign * depth, 1)
-            axname = "XYZ"[axis]
-            out.append({
-                "check": "penetration", "a": la, "b": lb, "depth": depth,
-                "message": f"{la} penetrates {lb} by {depth}cm along {axname} → nudge {nudge}",
-            })
+            yield la, ba, lb, bb
+
+
+def _penetration_findings(scope, neighbors, actor_map=None):
+    out = []
+    for la, ba, lb, bb in _solid_pairs(scope, neighbors, actor_map=actor_map, pad=0.0):
+        ov = _overlaps(ba, bb)
+        if not all(o > 0 for o in ov):
+            continue
+        axis = min(range(3), key=lambda i: ov[i])
+        depth = round(ov[axis], 1)
+        if depth < PEN_FLOOR:
+            continue
+        sign = 1.0 if ba["center"][axis] >= bb["center"][axis] else -1.0
+        nudge = [0.0, 0.0, 0.0]
+        nudge[axis] = round(sign * depth, 1)
+        axname = "XYZ"[axis]
+        out.append({
+            "check": "penetration", "a": la, "b": lb, "depth": depth,
+            "message": f"{la} penetrates {lb} by {depth}cm along {axname} → nudge {nudge}",
+        })
     return out
 
 
-def _zfight_findings(scope, neighbors):
+def _zfight_findings(scope, neighbors, actor_map=None, tag_cache=None):
     out = []
-    scope_names = {lbl for lbl, _ in scope}
-    seen = set()
-    for la, ba in scope:
-        aa = _ue.find_by_label(la)
-        if aa is not None and aa.get_class().get_name() in _NON_GROUNDED_CLASSES:
+    for la, ba, lb, bb in _solid_pairs(scope, neighbors, actor_map=actor_map, pad=COPLANAR):
+        planes = []
+        coincident_axes = 0
+        for i in range(3):
+            other = [j for j in range(3) if j != i]
+            if not all(_strict_ov(ba, bb, j) for j in other):
+                continue
+            if _overlaps(ba, bb)[i] <= COPLANAR:
+                continue
+            minc = abs(ba["min"][i] - bb["min"][i]) < COPLANAR
+            maxc = abs(ba["max"][i] - bb["max"][i]) < COPLANAR
+            if minc or maxc:
+                planes.append("XYZ"[i])
+            if minc and maxc:
+                coincident_axes += 1
+        if not planes:
             continue
-        for lb, bb in neighbors:
-            if lb == la:
+        if coincident_axes == 3:
+            out.append({
+                "check": "z_fight", "a": la, "b": lb,
+                "message": f"{la} is a DUPLICATE transform of {lb} (coincident) → delete one",
+            })
+        else:
+            if _intent_for("penetration", la, lb, actor_map=actor_map, tag_cache=tag_cache) is not None:
                 continue
-            ab = _ue.find_by_label(lb)
-            if ab is not None and ab.get_class().get_name() in _NON_GROUNDED_CLASSES:
-                continue
-            key = frozenset((la, lb))
-            if key in seen:
-                continue
-            if lb in scope_names:
-                seen.add(key)
-            planes = []
-            coincident_axes = 0
-            for i in range(3):
-                other = [j for j in range(3) if j != i]
-                if not all(_strict_ov(ba, bb, j) for j in other):
-                    continue
-                if _overlaps(ba, bb)[i] <= COPLANAR:
-                    continue
-                minc = abs(ba["min"][i] - bb["min"][i]) < COPLANAR
-                maxc = abs(ba["max"][i] - bb["max"][i]) < COPLANAR
-                if minc or maxc:
-                    planes.append("XYZ"[i])
-                if minc and maxc:
-                    coincident_axes += 1
-            if not planes:
-                continue
-            if coincident_axes == 3:
-                out.append({
-                    "check": "z_fight", "a": la, "b": lb,
-                    "message": f"{la} is a DUPLICATE transform of {lb} (coincident) → delete one",
-                })
-            else:
-                if _intent_for("penetration", la, lb) is not None:
-                    continue
-                out.append({
-                    "check": "z_fight", "a": la, "b": lb,
-                    "message": f"{la}↔{lb} coplanar on {'/'.join(planes)} (z-fight)",
-                })
+            out.append({
+                "check": "z_fight", "a": la, "b": lb,
+                "message": f"{la}↔{lb} coplanar on {'/'.join(planes)} (z-fight)",
+            })
     return out
 
 
@@ -409,11 +435,11 @@ def _unresolved_reason(labels):
     return "; ".join(bits)
 
 
-def _excluded_count(scope, neighbors):
+def _excluded_count(scope, neighbors, actor_map=None):
     labels = {lbl for lbl, _ in scope} | {lbl for lbl, _ in neighbors}
     n = 0
     for lbl in labels:
-        a = _ue.find_by_label(lbl)
+        a = actor_map.get(lbl) if actor_map is not None else _ue.find_by_label(lbl)
         if a is not None and not render.is_renderable(a):
             n += 1
     return n
@@ -436,14 +462,14 @@ def _class_hint(check, new):
             f"then validate op=expect a=<tag> b={common}")
 
 
-def _classify(check, findings, scope):
+def _classify(check, findings, scope, actor_map=None, tag_cache=None):
     scope_names = {lbl for lbl, _ in scope}
     intended, new, deeper = 0, [], []
     live_pairs = set()
     for f in findings:
         a, b = f["a"], f["b"]
         live_pairs.add(frozenset((a, b)))
-        e = _intent_for(check, a, b)
+        e = _intent_for(check, a, b, actor_map=actor_map, tag_cache=tag_cache)
         if e is None:
             new.append(f)
             continue
@@ -469,7 +495,7 @@ def _classify(check, findings, scope):
             continue
         a, b = e["a"], e["b"]
         parties = [a] if b == GROUND else [a, b]
-        is_obj = all(_ue.find_by_label(p) is not None for p in parties)
+        is_obj = all((p in actor_map if actor_map is not None else _ue.find_by_label(p) is not None) for p in parties)
         touched = any(p in scope_names for p in parties)
         if is_obj and touched and frozenset((a, b)) not in live_pairs:
             e["status"] = "vanished"
@@ -515,7 +541,7 @@ def _render_line(zfight, ground, pen, verbose=False, excluded=0):
     return "validate: " + " | ".join(segs) + excl
 
 
-def _expand_selectors(tokens):
+def _expand_selectors(tokens, level_list=None):
     """Expand actor selectors: exact labels, glob patterns (`SR_*`, `WH_*`), and `tag:<name>`.
 
     Exact labels that don't exist are preserved as-is so callers still report `<label>: no such actor`.
@@ -523,7 +549,7 @@ def _expand_selectors(tokens):
     """
     if not tokens:
         return [], []
-    all_actors = list(_ue.level_actors())
+    all_actors = list(level_list) if level_list is not None else list(_ue.level_actors())
     out = []
     seen = set()
     unmatched = []
@@ -558,9 +584,13 @@ def _expand_selectors(tokens):
 
 
 def run_validate(touched_labels=None, scene_wide=False, verbose=False):
-    _prune_dead_intents()
+    level_list = _ue.level_actors()
+    actor_map = {a.get_actor_label(): a for a in level_list}
+    bounds_cache = {}
+    tag_cache = {}
+    _prune_dead_intents(actor_map=actor_map)
     if scene_wide:
-        scope = _neighbors()
+        scope = _neighbors(level_list=level_list, bounds_cache=bounds_cache)
         if not scope:
             return {
                 "passed": True,
@@ -570,10 +600,11 @@ def run_validate(touched_labels=None, scene_wide=False, verbose=False):
                 "penetration": _empty("penetration"),
                 "line": "validate: clean — no spatial actors in level",
             }
+        neighbors = scope
     else:
         raw_list = [touched_labels] if isinstance(touched_labels, str) else list(touched_labels or [])
-        expanded, unmatched = _expand_selectors(raw_list)
-        scope = _spatial_actors(expanded)
+        expanded, unmatched = _expand_selectors(raw_list, level_list=level_list)
+        scope = _spatial_actors(expanded, actor_map=actor_map, bounds_cache=bounds_cache)
         if not scope:
             reason = (
                 ", ".join(f"{u}: matched 0 actors" for u in unmatched)
@@ -588,12 +619,12 @@ def run_validate(touched_labels=None, scene_wide=False, verbose=False):
                 "penetration": _empty("penetration"),
                 "line": f"validate: nothing to check — {reason}",
             }
-    neighbors = _neighbors()
-    ground_raw, ground_coplanar = _ground_findings(scope)
-    zfight = _zfight_findings(scope, neighbors) + ground_coplanar
-    ground = _classify(GROUND, ground_raw, scope)
-    pen = _classify("penetration", _penetration_findings(scope, neighbors), scope)
-    excluded = _excluded_count(scope, neighbors)
+        neighbors = _neighbors(level_list=level_list, bounds_cache=bounds_cache)
+    ground_raw, ground_coplanar = _ground_findings(scope, actor_map=actor_map)
+    zfight = _zfight_findings(scope, neighbors, actor_map=actor_map, tag_cache=tag_cache) + ground_coplanar
+    ground = _classify(GROUND, ground_raw, scope, actor_map=actor_map, tag_cache=tag_cache)
+    pen = _classify("penetration", _penetration_findings(scope, neighbors, actor_map=actor_map), scope, actor_map=actor_map, tag_cache=tag_cache)
+    excluded = _excluded_count(scope, neighbors, actor_map=actor_map)
     passed = (
         not zfight
         and not ground["new"] and not ground["vanished"]

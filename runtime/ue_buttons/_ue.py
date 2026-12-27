@@ -103,6 +103,62 @@ def bounds(actor):
     }
 
 
+def solid_bounds(actor):
+    """Solid renderable/mesh AABB in cm, ignoring non-solid trigger boxes & editor billboards.
+
+    For Blueprint actors that combine mesh geometry with oversized proximity trigger
+    BoxComponents or BillboardComponents (e.g. BP_DoorFrame), computes the tight union AABB
+    of StaticMeshComponents / DynamicMeshComponents via SystemLibrary.get_component_bounds.
+    Falls back to `bounds(actor)` for pure StaticMeshActors, lights, PlayerStart, etc.
+    """
+    if isinstance(actor, unreal.StaticMeshActor):
+        return bounds(actor)
+    if not hasattr(unreal.SystemLibrary, "get_component_bounds"):
+        return bounds(actor)
+    mesh_comps = []
+    for cls_name in ("StaticMeshComponent", "DynamicMeshComponent", "SkeletalMeshComponent"):
+        cls = getattr(unreal, cls_name, None)
+        if cls is None:
+            continue
+        try:
+            mesh_comps.extend(actor.get_components_by_class(cls))
+        except Exception:
+            continue
+    if not mesh_comps:
+        return bounds(actor)
+    mn = [float("inf")] * 3
+    mx = [float("-inf")] * 3
+    found = False
+    for c in mesh_comps:
+        try:
+            if isinstance(c, unreal.StaticMeshComponent):
+                sm = c.get_editor_property("static_mesh")
+                if sm is None:
+                    continue
+            origin, extent, _rad = unreal.SystemLibrary.get_component_bounds(c)
+            ox, oy, oz = float(origin.x), float(origin.y), float(origin.z)
+            ex, ey, ez = float(extent.x), float(extent.y), float(extent.z)
+            if ex == 0.0 and ey == 0.0 and ez == 0.0:
+                continue
+            mn[0] = min(mn[0], ox - ex)
+            mn[1] = min(mn[1], oy - ey)
+            mn[2] = min(mn[2], oz - ez)
+            mx[0] = max(mx[0], ox + ex)
+            mx[1] = max(mx[1], oy + ey)
+            mx[2] = max(mx[2], oz + ez)
+            found = True
+        except Exception:
+            continue
+    if not found:
+        return bounds(actor)
+    return {
+        "center": [0.5 * (mn[0] + mx[0]), 0.5 * (mn[1] + mx[1]), 0.5 * (mn[2] + mx[2])],
+        "size": [mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]],
+        "min": mn,
+        "max": mx,
+    }
+
+
 def support_point(actor, b=None):
     """[x, y, base_z] where actor meets support. Capsule-only markers (PlayerStart) use
     capsule bottom so editor sprite/arrow billboards don't read as buried."""

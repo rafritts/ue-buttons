@@ -279,6 +279,16 @@ def _make_fake_unreal():
         def get_scaled_capsule_half_height(self):
             return 88.0
 
+    class BillboardComponent(PrimitiveComponent):
+        def __init__(self, name="BillboardComponent_1"):
+            super().__init__(name)
+            self.sprite_scale = 1.0
+
+        def get_editor_property(self, name):
+            if hasattr(self, name):
+                return getattr(self, name)
+            raise AttributeError(name)
+
     class Actor:
         _cls_name = "StaticMeshActor"
 
@@ -608,6 +618,7 @@ def _make_fake_unreal():
     u.DynamicMeshComponent = DynamicMeshComponent
     u.InstancedStaticMeshComponent = InstancedStaticMeshComponent
     u.CapsuleComponent = CapsuleComponent
+    u.BillboardComponent = BillboardComponent
     u.Actor = Actor
     u.StaticMeshActor = StaticMeshActor
     u.DynamicMeshActor = DynamicMeshActor
@@ -1015,6 +1026,60 @@ class TestUEButtons2Runtime(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["severity"], "warning")
         self.assertTrue(findings[0]["stats"]["background_throttled"])
+
+    def test_validate_large_map_sweep_prune_and_plugin_material_resolve(self):
+        import time
+        from ue_buttons import runner as ueb_runner
+
+        # 600 spaced props + 1 overlapping pair
+        for i in range(600):
+            fake_unreal._state["actors"].append(
+                fake_unreal.StaticMeshActor(f"Prop_{i:03d}", location=(i * 250.0, 0.0, 50.5), extent=(40, 40, 50))
+            )
+        fake_unreal._state["actors"].append(
+            fake_unreal.StaticMeshActor("Prop_Overlap", location=(510.0, 0.0, 50.5), extent=(40, 40, 50))
+        )
+        t0 = time.monotonic()
+        vr = router.handle("validate", {"op": "run", "targets": "Prop_Overlap,Prop_002"})
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 1.0, f"validate took too long on 600 actors: {elapsed:.2f}s")
+        self.assertFalse(vr["validate"]["passed"])
+        self.assertEqual(len(vr["validate"]["penetration"]["new"]), 1)
+
+        # Plugin path material resolution (/USDCore/...)
+        fake_unreal._state["assets"]["/USDCore/Materials/UsdPreviewSurface"] = fake_unreal.Material(
+            "UsdPreviewSurface", "/USDCore/Materials/UsdPreviewSurface"
+        )
+        mat, mpath = ueb_runner._resolve_material("/USDCore/Materials/UsdPreviewSurface")
+        self.assertIsNotNone(mat)
+        self.assertEqual(mpath, "/USDCore/Materials/UsdPreviewSurface")
+
+    def test_solid_bounds_ignores_trigger_box_and_leveldiff_skips_billboard(self):
+        from ue_buttons import leveldiff
+
+        door = fake_unreal.Actor("BP_Door", location=(0, 0, 150), extent=(500, 500, 250))
+        door._cls_name = "BP_DoorFrame_C"
+        bb = fake_unreal.BillboardComponent("BillboardComponent_1")
+        door._components.append(bb)
+        nearby = fake_unreal.StaticMeshActor("NearbyCrate", location=(260, 0, 50.5), extent=(40, 40, 50))
+        fake_unreal._state["actors"].extend([door, nearby])
+
+        # Tight solid bounds on the door's StaticMeshComponent: only [-50..+50] in X, Z=[0.5..300.5]
+        fake_unreal.SystemLibrary.get_component_bounds = staticmethod(
+            lambda _c: (fake_unreal.Vector(0, 0, 150.5), fake_unreal.Vector(50, 100, 150), 180.0)
+        )
+        try:
+            vr = router.handle("validate", {"op": "run", "targets": "BP_Door,NearbyCrate"})
+            self.assertTrue(vr["validate"]["passed"], vr["validate"]["line"])
+        finally:
+            delattr(fake_unreal.SystemLibrary, "get_component_bounds")
+
+        # Mutating BillboardComponent property should not show up in leveldiff
+        s0 = leveldiff.snapshot()
+        bb.sprite_scale = 2.5
+        s1 = leveldiff.snapshot()
+        d = leveldiff.diff(s0, s1)
+        self.assertEqual(d["changed"], [])
 
 
 if __name__ == "__main__":

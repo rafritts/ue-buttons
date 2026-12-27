@@ -116,7 +116,7 @@ def _ensure_tags(actor, extra_tags=None):
 def _resolve_material(query):
     if not query:
         raise ValueError("Material query cannot be empty")
-    if isinstance(query, str) and query.startswith(("/Game/", "/Engine/")):
+    if isinstance(query, str) and query.startswith("/"):
         mat = _ue.load_asset(query)
         if mat is not None:
             return mat, query
@@ -133,7 +133,7 @@ def _resolve_material(query):
     return mat, mpath
 
 
-def _create_material_instance(parent, name, textures=None, scalars=None, folder="/Game/UEB_Materials"):
+def _create_material_instance(parent, name, textures=None, scalars=None, vectors=None, folder="/Game/UEB_Materials"):
     """Author a MaterialInstanceConstant with upfront param validation and read-back check."""
     if not parent or not name:
         raise ValueError("material_instance requires parent and name")
@@ -141,14 +141,20 @@ def _create_material_instance(parent, name, textures=None, scalars=None, folder=
     mel = unreal.MaterialEditingLibrary
     known_tex = {str(x) for x in mel.get_texture_parameter_names(p_mat)}
     known_sca = {str(x) for x in mel.get_scalar_parameter_names(p_mat)}
+    known_vec = {str(x) for x in mel.get_vector_parameter_names(p_mat)} if hasattr(mel, "get_vector_parameter_names") else set()
     textures = textures or {}
     scalars = scalars or {}
+    vectors = vectors or {}
     bad_tex = [k for k in textures if k not in known_tex]
     if bad_tex:
         raise ValueError(f"Unknown texture param(s) {bad_tex} on '{p_path}'; known: {sorted(known_tex)}")
     bad_sca = [k for k in scalars if k not in known_sca]
     if bad_sca:
         raise ValueError(f"Unknown scalar param(s) {bad_sca} on '{p_path}'; known: {sorted(known_sca)}")
+    if known_vec:
+        bad_vec = [k for k in vectors if k not in known_vec]
+        if bad_vec:
+            raise ValueError(f"Unknown vector param(s) {bad_vec} on '{p_path}'; known: {sorted(known_vec)}")
 
     resolved_tex = {}
     for k, tq in textures.items():
@@ -177,6 +183,14 @@ def _create_material_instance(parent, name, textures=None, scalars=None, folder=
         mel.set_material_instance_texture_parameter_value(mi, unreal.Name(k), tobj)
     for k, val in scalars.items():
         mel.set_material_instance_scalar_parameter_value(mi, unreal.Name(k), float(val))
+    for k, val in vectors.items():
+        if isinstance(val, unreal.LinearColor):
+            lc = val
+        else:
+            r, g, b = float(val[0]), float(val[1]), float(val[2])
+            a = float(val[3]) if len(val) > 3 else 1.0
+            lc = unreal.LinearColor(r, g, b, a)
+        mel.set_material_instance_vector_parameter_value(mi, unreal.Name(k), lc)
     mel.update_material_instance(mi)
     unreal.EditorAssetLibrary.save_asset(pkg_path)
     return {"asset": pkg_path, "parent": p_path, "textures": list(resolved_tex), "scalars": dict(scalars)}
@@ -518,8 +532,8 @@ class UEBHelpers:
             dc.set_editor_property("sort_order", int(sort_order))
         return a
 
-    def material_instance(self, parent, name, textures=None, scalars=None, folder="/Game/UEB_Materials"):
-        return _create_material_instance(parent, name, textures=textures, scalars=scalars, folder=folder)
+    def material_instance(self, parent, name, textures=None, scalars=None, vectors=None, folder="/Game/UEB_Materials"):
+        return _create_material_instance(parent, name, textures=textures, scalars=scalars, vectors=vectors, folder=folder)
 
     def set_material(self, actor_or_label, material_query, slot=0):
         a = _as_actor(actor_or_label)
